@@ -66,6 +66,7 @@ _OV_FOLLOW = {"FOLLOW_GAP": 6.0, "SAFETY_GAP": 5.2}   # 原参数：其他连续
 _OV_FOLLOW_SC2 = {"FOLLOW_GAP": 10.5, "SAFETY_GAP": 9.7}
 _OV_EMERGENCY = {"EMERGENCY_GAP": 5.0, "STOP_DECEL": 2.0}
 _OV_INTERSECTION = {"INTERSECTION_SPEED": 8.0}
+_OV_INTERSECTION_SC3 = {"INTERSECTION_SPEED": 9.0}
 _OV_GREEN_BLOCK = {"GREEN_BLOCK_CREEP_SPEED": 4.0}
 _OV_OVERTAKE = {"OVERTAKE_SPEED": 8.0}
 # 场景2左侧超车：横向偏移略收、过渡段拉长，车头在双黄线前摆正，
@@ -102,6 +103,14 @@ LANE_CHANGE_MIDDLE_OFFSET = 0.0     # m（0 = 不做额外横向闪避）
 _OV_LANE_CHANGE_SC2 = {"STATIC_OBSTACLE_RANGE": 0.0}
 # 场景2环岛驶出：同样关闭静态障碍物闪避，避免出环岛后带着横向摆动进入变道。
 _OV_RING_SC2 = {"STATIC_OBSTACLE_RANGE": 0.0}
+# 场景3垂直车道泊车：沿用倒车入位几何；起点提前量按 S3 车位实测调到 1.9m，
+# 离线运动学仿真最终 dx=+0.29m, dy=+0.12m（基本在车位正中）。
+_OV_PARK_REVERSE_SC3 = {
+    **_OV_PARK_REVERSE,
+    # 日志实测最终 y=-452.58（车位横向偏 -0.58m，即用户看到的“偏左”）。
+    # 提前量 1.9 -> 1.4，让倒车终点沿车位排向右移约 0.5m。
+    "PARK_ANGLED_FORWARD_EXTRA": 1.4,
+}
 # 场景2平行车道泊车：接近车位时也保持与前车的安全间距，避免追尾。
 _OV_PARK_SC2 = {
     "PARK_SPEED": 2.0,
@@ -232,7 +241,11 @@ SCENARIO_3 = ScenarioSpec(
     idx=3,
     level=2,
     base_time=285.0,
-    overrides={"INTERSECTION_SPEED": 8.0},
+    overrides={
+        "INTERSECTION_SPEED": 9.0,
+        "LATERAL_ACCEL": 2.2,
+        "CRUISE_SPEED": 14.5,
+    },
     elements=(
         _el(0, "车辆直行", (), 100, 100, line_penalty=10),
         _el(1, "环岛驶入、驶出", ("环岛", "环岛驶入驶出"), 200, 100,
@@ -240,7 +253,7 @@ SCENARIO_3 = ScenarioSpec(
         _el(2, "连续转弯", (), 200, 100, line_penalty=20),
         _el(3, "十字路口通行", ("十字路口",), 200, 200,
             line_penalty=20, collision_penalty=True, signal_penalty=True,
-            overrides=_OV_INTERSECTION,
+            overrides=_OV_INTERSECTION_SC3,
             notes="有信号灯和其他交通参与者"),
         _el(4, "匝道行驶", ("匝道",), 200, 100, line_penalty=20),
         _el(5, "车辆跟随", ("跟随",), 100, 100,
@@ -251,7 +264,8 @@ SCENARIO_3 = ScenarioSpec(
             notes="到达同车道终点不视为结束"),
         _el(7, "垂直车道泊车", ("垂直", "垂直泊车"), 200, 200,
             hold_seconds=5.0, line_penalty=20, collision_penalty=True,
-            overrides=_OV_PARK),
+            overrides=_OV_PARK_REVERSE_SC3,
+            notes="倒车入位（车头朝外），到达后保持5s"),
     ),
 )
 
@@ -547,7 +561,7 @@ def make_controller_class(single: ModuleType) -> type:
         def _parking_path(self, msg, goal_point):
             if (
                 self.lianxu_reverse_vertical
-                and "垂直泊车" in str(self.scene_name)
+                and "垂直" in str(self.scene_name)
                 and goal_point is not None
             ):
                 # 只在接近车位时锁存倒车路径。若在元素起点（离车位 180m）
@@ -567,7 +581,7 @@ def make_controller_class(single: ModuleType) -> type:
                             else ""
                         )
                         logger.info(
-                            "[泊车] 垂直泊车改为倒车入位（车头朝外，"
+                            "[泊车] 垂直车位改为倒车入位（车头朝外，"
                             "圆弧半径 %.1fm，距车位 %.1fm%s）",
                             float(self.cfg.PARK_ANGLED_RADIUS),
                             distance,
@@ -602,7 +616,7 @@ def make_controller_class(single: ModuleType) -> type:
             # 即使横向还有偏差也进入“到点保持”，避免一直倒到车位外。
             if (
                 self.lianxu_reverse_vertical
-                and "垂直泊车" in str(self.scene_name)
+                and "垂直" in str(self.scene_name)
                 and self.reverse
                 and self._park_axis is not None
                 and self._park_target is not None
@@ -612,13 +626,17 @@ def make_controller_class(single: ModuleType) -> type:
                 cx, cy = self._park_target
                 x = float(msg.pose_gnss.pos_x)
                 y = float(msg.pose_gnss.pos_y)
-                if (x - cx) * ex + (y - cy) * ey > 0.25:
+                along = (x - cx) * ex + (y - cy) * ey
+                # 场景3日志：车停 x=-0.56m（西/左）。把结束阈值提前到
+                # -0.30m，让车在接近车位中心前就制动，最终往东（右）移。
+                threshold = 0.25 if self.lianxu_scenario_idx != 3 else -0.30
+                if along > threshold:
                     if not self._lianxu_park_pass_logged:
                         self._lianxu_park_pass_logged = True
                         lateral = abs((x - cx) * (-ey) + (y - cy) * ex)
                         logger.warning(
-                            "[泊车] 已越过车位中心，提前结束倒车"
-                            "（距中心线 %.2fm）",
+                            "[泊车] 到达车位中心附近，结束倒车"
+                            "（横向偏差 %.2fm）",
                             lateral,
                         )
                     self._park_script[3] = 2
@@ -1400,10 +1418,14 @@ def run_one_scene(
     controller.lianxu_scenario_idx = scenario.idx if scenario is not None else 0
     controller.lianxu_reverse_vertical = bool(
         scenario is not None
-        and any(el.name == "垂直泊车" for el in scenario.elements)
+        and scenario.idx in (1, 3)
+        and any("垂直" in el.name for el in scenario.elements)
     )
     if controller.lianxu_reverse_vertical:
-        logger.info("[泊车] 检测到场景1的垂直泊车：本次使用倒车入位")
+        logger.info(
+            "[泊车] 检测到连续场景%d的垂直车位：本次使用倒车入位",
+            scenario.idx,
+        )
     normal_end = False
     try:
         for msg, _frames in api.main_loop():
