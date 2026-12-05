@@ -128,9 +128,10 @@ _OV_PARK_SC2 = {
 }
 # 平行泊车倒车起点整体沿车道回退 0.6m：车头不再扫到前方停放车后角。
 SC2_PARALLEL_ALONG_BIAS = -0.6
-# 场景4平行车位方向与S2相反：倒车起点回退量取 -1.0 才能把车尾从后方
-# 停放车前挪回车位中心，而不是继续往后蹭。
-SC4_PARALLEL_ALONG_BIAS = -1.0
+# 场景4平行车位方向与S2相反：倒车起点回退量取 -1.2，让车头在倒车
+# 第一段圆弧时离前方停放车更远；终点再用 TARGET_SHIFT 拉回车位中心。
+SC4_PARALLEL_ALONG_BIAS = -1.2
+SC4_PARALLEL_TARGET_SHIFT = 0.9
 
 
 # ============================ 附件二规格 ============================
@@ -922,12 +923,12 @@ def make_controller_class(single: ModuleType) -> type:
                 and path is not None
                 and self._park_target is not None
             ):
-                # S4 车位：-1.0 的回退起点能避开前车，但目标点也被带后
-                # 0.84m，平台不认车位，停车元素要多等 60s。这里保留前段
-                # 圆弧和倒车起点，只把车位中心 C 及其后的延伸段沿车道前移。
+                # S4 车位：-1.2 的回退起点让车头避开前方停放车，但目标点
+                # 也被带后；这里保留前段圆弧和倒车起点，只把车位中心 C 及
+                # 其后的延伸段沿车道前移，让最终停车点仍落在车位中心。
                 yaw = single.ego_yaw(msg)
                 fx, fy = math.cos(yaw), math.sin(yaw)
-                shift = 0.8
+                shift = SC4_PARALLEL_TARGET_SHIFT
                 tx, ty = self._park_target
                 moved = False
                 points = []
