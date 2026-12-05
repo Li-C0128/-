@@ -69,6 +69,13 @@ _OV_INTERSECTION = {"INTERSECTION_SPEED": 8.0}
 _OV_INTERSECTION_SC3 = {"INTERSECTION_SPEED": 9.0}
 _OV_GREEN_BLOCK = {"GREEN_BLOCK_CREEP_SPEED": 4.0}
 _OV_OVERTAKE = {"OVERTAKE_SPEED": 8.0}
+# 复杂路况超车：进场先降速，给刚出现的静止障碍车留反应距离。
+_OV_OVERTAKE_COMPLEX = {
+    # 复杂超车元素包含较长直道：直道允许加速跑完，只有真正的超车动作降到 6m/s。
+    "CRUISE_SPEED": 14.5,
+    "OVERTAKE_SPEED": 6.0,
+    "OVERTAKE_RAMP": 8.0,
+}
 # 场景2左侧超车：横向偏移略收、过渡段拉长，车头在双黄线前摆正，
 # 避免转弯过程中前角扫过双黄线。其他场景仍用原超车参数。
 _OV_OVERTAKE_SC2 = {
@@ -121,6 +128,9 @@ _OV_PARK_SC2 = {
 }
 # 平行泊车倒车起点整体沿车道回退 0.6m：车头不再扫到前方停放车后角。
 SC2_PARALLEL_ALONG_BIAS = -0.6
+# 场景4平行车位方向与S2相反：倒车起点回退量取 -1.0 才能把车尾从后方
+# 停放车前挪回车位中心，而不是继续往后蹭。
+SC4_PARALLEL_ALONG_BIAS = -1.0
 
 
 # ============================ 附件二规格 ============================
@@ -274,7 +284,12 @@ SCENARIO_4 = ScenarioSpec(
     idx=4,
     level=2,
     base_time=480.0,
-    overrides={"FOLLOW_GAP": 6.0, "EMERGENCY_GAP": 5.0},
+    overrides={
+        "FOLLOW_GAP": 6.0,
+        "EMERGENCY_GAP": 5.0,
+        "LATERAL_ACCEL": 2.2,
+        "CRUISE_SPEED": 14.5,
+    },
     elements=(
         _el(0, "车辆直行", (), 100, 100, line_penalty=10),
         _el(1, "连续转弯", (), 200, 100, line_penalty=20),
@@ -285,10 +300,11 @@ SCENARIO_4 = ScenarioSpec(
             overrides=_OV_FOLLOW, notes="前车不定速；间距<5m扣20"),
         _el(4, "十字路口通行", ("十字路口",), 200, 200,
             line_penalty=20, collision_penalty=True, signal_penalty=True,
-            overrides=_OV_INTERSECTION),
+            overrides=_OV_INTERSECTION_SC3),
         _el(5, "复杂路况超车", ("复杂超车",), 200, 200,
-            line_penalty=20, collision_penalty=True, overrides=_OV_OVERTAKE,
-            notes="仅限指定道路"),
+            line_penalty=20, collision_penalty=True,
+            overrides=_OV_OVERTAKE_COMPLEX,
+            notes="仅限指定道路；进场降速并等车摆正后再超"),
         _el(6, "匝道行驶", ("匝道",), 200, 100, line_penalty=20,
             notes="直走不出匝道不得分"),
         _el(7, "车辆紧急停止", ("紧急停止",), 100, 100,
@@ -302,7 +318,8 @@ SCENARIO_4 = ScenarioSpec(
              notes="到达同车道终点不视为结束"),
         _el(11, "平行车道泊车", ("平行", "平行泊车"), 200, 200,
              hold_seconds=5.0, line_penalty=20, collision_penalty=True,
-             overrides=_OV_PARK),
+             overrides=_OV_PARK_SC2,
+             notes="使用沿车道回退+横向补偿，停正且不碰前车"),
     ),
 )
 
@@ -336,7 +353,8 @@ SCENARIO_5 = ScenarioSpec(
             line_penalty=20, collision_penalty=True, signal_penalty=True,
             overrides=_OV_INTERSECTION),
         _el(9, "复杂路况超车", ("复杂超车",), 200, 200,
-            line_penalty=20, collision_penalty=True, overrides=_OV_OVERTAKE),
+            line_penalty=20, collision_penalty=True,
+            overrides=_OV_OVERTAKE_COMPLEX),
         _el(10, "匝道行驶", ("匝道",), 200, 100, line_penalty=20),
         _el(11, "辅路驶入、驶出", ("辅路", "辅路驶入驶出"), 200, 100,
              line_penalty=20),
@@ -557,6 +575,7 @@ def make_controller_class(single: ModuleType) -> type:
         _lianxu_lane_bias_scene = ""
         _lianxu_lane_bias_active = False
         _lianxu_park_front_hold = False
+        _lianxu_yield_since = None
 
         def _parking_path(self, msg, goal_point):
             if (
@@ -718,8 +737,161 @@ def make_controller_class(single: ModuleType) -> type:
                 return 0.0, True
             return result_target, waiting
 
+        def _signal_constraint(
+            self, msg, path, measure_path, measure_s, ego_s, speed, target
+        ):
+            # 场景4红绿灯路口按“车辆跟随”处理：不再单独按信号灯拦停，
+            # 由跟车约束跟随前车通过，避免红灯停车点/出口甩头。
+            if self.lianxu_scenario_idx == 4 and "十字路口" in str(self.scene_name):
+                self._last_signal = None
+                return target, False
+            return super()._signal_constraint(
+                msg, path, measure_path, measure_s, ego_s, speed, target
+            )
+
+        def _intersection_yield(self, msg, path, measure_s, ego_s, target):
+            """路口让行修正：只对真正横向来车让行，同向相邻车道不算。"""
+            if self.lianxu_scenario_idx == 4 and "十字路口" in str(self.scene_name):
+                self._last_signal = None
+                return target, False
+            result, waiting = super()._intersection_yield(
+                msg, path, measure_s, ego_s, target
+            )
+            if self.kind != single.SceneKind.INTERSECTION:
+                self._lianxu_yield_since = None
+                return result, waiting
+
+            # 红灯兜底：明细里见过 target=8、绿灯/红灯切换时车身冲过停止线
+            # 并在出口左右摆。这里只要灯是 RED 且还没到停止线，就强制刹停。
+            signal = self._last_signal
+            if signal is not None and getattr(signal.state, "name", "") == "RED":
+                d_stop = float(getattr(signal, "distance_to_stop", 0.0) or 0.0)
+                if d_stop > 1.0:
+                    self._lianxu_yield_since = None
+                    return 0.0, True
+
+            now = float(
+                getattr(getattr(msg, "scene_status", None), "used_time", 0.0) or 0.0
+            )
+            cross = single.cross_traffic_ahead(msg, path, ego_s, self.cfg)
+            yaw = single.ego_yaw(msg)
+            movement = single.planned_movement(path, ego_s)
+            left_turn = movement == single.LEFT_TURN
+            real_cross = False
+            close_real = False
+            for lead in cross:
+                obstacle = getattr(lead, "obstacle", None)
+                if obstacle is None:
+                    continue
+                ob_yaw = -math.radians(
+                    float(getattr(obstacle, "ori_z", 0.0) or 0.0)
+                )
+                rel = abs(single.wrap_angle(ob_yaw - yaw))
+                if left_turn:
+                    # 无保护左转：横向/对向直行车都算冲突。
+                    real = rel > math.radians(35.0)
+                else:
+                    # 直行/右转：只对真正横穿的车辆让行。
+                    real = math.radians(35.0) < rel < math.radians(145.0)
+                if real:
+                    real_cross = True
+                    if float(getattr(lead, "ds", 99.0)) < 9.0:
+                        close_real = True
+                    break
+
+            # 绿灯直行时 single 会直接返回，不看横向车。这里补一道：
+            # 真有横穿车辆已经贴近路口时仍刹车，避免被侧面车辆撞上后
+            # 速度/方向被平台碰撞冲量带飞（日志里 v=0 时突然到 7~8m/s）。
+            if close_real:
+                if self._lianxu_yield_since is None:
+                    self._lianxu_yield_since = now
+                if now - self._lianxu_yield_since > 10.0:
+                    self._lianxu_yield_since = None
+                    logger.warning("[路口] 横向来车持续冲突 10s，低速通过")
+                    return min(target, 4.0), False
+                return 0.0, True
+
+            if not waiting:
+                self._lianxu_yield_since = None
+                return result, waiting
+
+            signal = self._last_signal
+            if signal is not None and getattr(signal.state, "name", "") in (
+                "RED", "YELLOW"
+            ):
+                # 红灯/黄灯仍按信号停车，不在这里放行。
+                self._lianxu_yield_since = None
+                return result, waiting
+
+            if self._lianxu_yield_since is None:
+                self._lianxu_yield_since = now
+
+            if cross and not real_cross:
+                # 日志里 id -18884 是相邻车道同向行驶，不是横穿车辆。
+                self._lianxu_yield_since = None
+                return target, False
+            if now - self._lianxu_yield_since > 10.0:
+                # 真横向来车长时间不让行：兜底放行，避免整局卡死。
+                self._lianxu_yield_since = None
+                logger.warning("[路口] 让行超时 10s，低速继续通过")
+                return min(target, 4.0), False
+            return result, waiting
+
+        def _overtake_path(self, msg, path, ego_s, x, y, sim_now):
+            """复杂路况超车：不用整条约 4.7km 的静态路线做偏移。
+
+            日志里该元素一开始路径长度变成 4719m，车辆满舵乱摆。
+            这里改为：车没摆正前不触发超车；触发后只在约 19m 的局部轨迹上
+            做横向偏移。
+            """
+            if "复杂" not in str(self.scene_name):
+                return super()._overtake_path(
+                    msg, path, ego_s, x, y, sim_now
+                )
+
+            if not self._overtake_active:
+                route = self._static_path
+                if route is not None and not route.is_empty:
+                    rs, rd, _idx = route.project(x, y)
+                    route_heading = route.heading_at(rs)
+                    heading_err = abs(
+                        single.wrap_angle(single.ego_yaw(msg) - route_heading)
+                    )
+                    if abs(rd) > 1.0 or heading_err > math.radians(20.0):
+                        # 还在路口出口转弯/偏离车道，先按轨迹走正。
+                        return path, ego_s, 0.0, False
+
+            result = super()._overtake_path(msg, path, ego_s, x, y, sim_now)
+            if not self._overtake_active:
+                return result
+
+            offset = self.cfg.OVERTAKE_OFFSET * self._overtake_scale
+            ramp = self._overtake_ramp_use
+            # 局部轨迹每帧都从车头重新生成。若 start=ego_s+ramp，偏移区
+            # 永远在车头前方，车永远走不进偏移段（日志里 d 只有 1.1m，
+            # 车没超过去反而顶到前车）。这里从车头位置就开始偏移。
+            start = 0.0
+            end = path.length
+            if end - start < 2.0 or abs(offset) < 0.05:
+                return result
+            local = path.offset_path(start, end, offset, ramp=min(ramp, end))
+            if local is None or local.is_empty:
+                return result
+            new_s, new_d, idx = local.project(x, y)
+            self._hint = idx
+            return local, new_s, new_d, True
+
         def step(self, msg):
             vc = super().step(msg)
+            # 路口限速兜底：不要带着巡航速度冲进十字路口，否则绿灯
+            # 剩余时间不够时会闯红灯，随后在路口出口左右甩头。
+            if self.kind == single.SceneKind.INTERSECTION:
+                speed = abs(float(getattr(msg.main_vehicle, "speed", 0.0) or 0.0))
+                cap = float(self.cfg.INTERSECTION_SPEED)
+                if speed > cap + 0.8:
+                    vc.throttle = 0.0
+                    vc.brake = max(float(vc.brake), 0.35)
+
             # 场景2平行泊车：park_path 锁存后 single 会跳过跟车约束，
             # 这里对“同车道、正在移动的前车”做最后一道硬保护。
             if self.lianxu_scenario_idx == 2 and "平行" in str(self.scene_name):
@@ -734,12 +906,44 @@ def make_controller_class(single: ModuleType) -> type:
 
         def _parallel_path(self, msg, goal_point, *args, **kwargs):
             # 前车还没拉开距离时先不锁存平行泊车路径，避免忽略前车。
-            if self.lianxu_scenario_idx == 2 and "平行" in str(self.scene_name):
+            if self.lianxu_scenario_idx in (2, 4) and "平行" in str(self.scene_name):
                 if self._lianxu_moving_front_gap(msg) < 12.0:
                     return None
                 # 倒车起点整体回退：车头不再扫到前方停放车后角。
-                kwargs.setdefault("along_bias", SC2_PARALLEL_ALONG_BIAS)
-            return super()._parallel_path(msg, goal_point, *args, **kwargs)
+                along = (
+                    SC4_PARALLEL_ALONG_BIAS
+                    if self.lianxu_scenario_idx == 4
+                    else SC2_PARALLEL_ALONG_BIAS
+                )
+                kwargs.setdefault("along_bias", along)
+            path = super()._parallel_path(msg, goal_point, *args, **kwargs)
+            if (
+                self.lianxu_scenario_idx == 4
+                and path is not None
+                and self._park_target is not None
+            ):
+                # S4 车位：-1.0 的回退起点能避开前车，但目标点也被带后
+                # 0.84m，平台不认车位，停车元素要多等 60s。这里保留前段
+                # 圆弧和倒车起点，只把车位中心 C 及其后的延伸段沿车道前移。
+                yaw = single.ego_yaw(msg)
+                fx, fy = math.cos(yaw), math.sin(yaw)
+                shift = 0.8
+                tx, ty = self._park_target
+                moved = False
+                points = []
+                for px, py in path.points:
+                    if not moved and math.hypot(px - tx, py - ty) <= 0.12:
+                        moved = True
+                    if moved:
+                        points.append((px + fx * shift, py + fy * shift))
+                    else:
+                        points.append((px, py))
+                if moved:
+                    new_path = single.Path(points)
+                    if not new_path.is_empty:
+                        path = new_path
+                        self._park_target = (tx + fx * shift, ty + fy * shift)
+            return path
 
         def _lianxu_moving_front_gap(self, msg) -> float:
             """同车道、正在移动的前车中心距；静止车辆（停放车）不算。"""
