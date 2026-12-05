@@ -126,12 +126,22 @@ _OV_PARK_SC2 = {
     # 横向预置从 0.28 降到 0.15：终点更居中，同时配合下面回退仍能避开前车。
     "PARK_PARALLEL_TARGET_BIAS": 0.15,
 }
+# 场景4平行泊车：横向 clearance 从 0.7 收到 0.5，倒车起点少向前探
+# 0.2m，第一段圆弧时车头离前方停放车后角更远。
+_OV_PARK_S4 = {
+    **_OV_PARK_SC2,
+    "PARK_PARALLEL_CLEARANCE": 0.5,
+    # 车位中心再向车道侧偏 0.35m：倒车末段车头左前角与前方停放车
+    # 右后角拉开横向距离，同时仍在车位判定范围内。
+    "PARK_PARALLEL_TARGET_BIAS": 0.35,
+}
 # 平行泊车倒车起点整体沿车道回退 0.6m：车头不再扫到前方停放车后角。
 SC2_PARALLEL_ALONG_BIAS = -0.6
 # 场景4平行车位方向与S2相反：倒车起点回退量取 -1.2，让车头在倒车
-# 第一段圆弧时离前方停放车更远；终点再用 TARGET_SHIFT 拉回车位中心。
+# 第一段圆弧时离前方停放车更远；TARGET_SHIFT 从 0.9 收到 0.7，让车
+# 更晚回正（最后一段直线更短），同时终点仍接近车位中心。
 SC4_PARALLEL_ALONG_BIAS = -1.2
-SC4_PARALLEL_TARGET_SHIFT = 0.9
+SC4_PARALLEL_TARGET_SHIFT = 0.7
 
 
 # ============================ 附件二规格 ============================
@@ -319,8 +329,8 @@ SCENARIO_4 = ScenarioSpec(
              notes="到达同车道终点不视为结束"),
         _el(11, "平行车道泊车", ("平行", "平行泊车"), 200, 200,
              hold_seconds=5.0, line_penalty=20, collision_penalty=True,
-             overrides=_OV_PARK_SC2,
-             notes="使用沿车道回退+横向补偿，停正且不碰前车"),
+             overrides=_OV_PARK_S4,
+             notes="S4 专用回退/横向补偿，停正且不碰前车"),
     ),
 )
 
@@ -723,19 +733,32 @@ def make_controller_class(single: ModuleType) -> type:
                 msg, path, ego_s, speed, target,
                 goal_remaining, ignore_static,
             )
-            if (
-                self.lianxu_scenario_idx != 2
-                or str(self.scene_name) != "车辆跟随"
-                or self._gap_f is None
-            ):
+            if str(self.scene_name) != "车辆跟随" or self._gap_f is None:
                 return result_target, waiting
 
-            gap = self._gap_f
-            # 规则“小于 5m 扣 20 分”按车身间距计：中心距 = 车身间距
-            # + 两车半长（约 2.2 + 2.25 = 4.45m）。目标中心距 10.5m
-            # 对应车身间距约 6m；中心距低于 9.7m（车身约 5.25m）直接刹停。
-            if gap < 9.7:
-                return 0.0, True
+            if self.lianxu_scenario_idx == 2:
+                gap = self._gap_f
+                # 规则“小于 5m 扣 20 分”按车身间距计：中心距 = 车身间距
+                # + 两车半长（约 2.2 + 2.25 = 4.45m）。目标中心距 10.5m
+                # 对应车身间距约 6m；中心距低于 9.7m（车身约 5.25m）直接刹停。
+                if gap < 9.7:
+                    return 0.0, True
+                return result_target, waiting
+
+            if self.lianxu_scenario_idx == 4:
+                # 场景4跟车：间距宽松时直接保持前车速度，不再把目标压到
+                # 前车速度以下导致本车明显减速/接近停车（平台会误判停车）。
+                if (
+                    not waiting
+                    and self._lead_speed_f is not None
+                    and self._gap_f > 8.0
+                ):
+                    lead_v = max(
+                        0.0, min(self._lead_speed_f, self.cfg.CRUISE_SPEED)
+                    )
+                    return lead_v, False
+                return result_target, waiting
+
             return result_target, waiting
 
         def _signal_constraint(
