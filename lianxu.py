@@ -64,10 +64,17 @@ logger = logging.getLogger("lianxu")
 _OV_FOLLOW = {"FOLLOW_GAP": 6.0, "SAFETY_GAP": 5.2}   # 原参数：其他连续场景不动
 # 连续场景2专用：加跟车目标间距，并给 5m 规则留更大安全余量。
 _OV_FOLLOW_SC2 = {"FOLLOW_GAP": 10.5, "SAFETY_GAP": 9.7}
+# 紧急停止（附件二 2.4）：后车“以中心点计”停在距前车中心点 5m 处，
+# 速度/加速度为 0 并保持 5s。single 的 EMERGENCY_GAP 正是中心点间距，
+# 因此取 5.0；蠕行残差约 0.1m，仍在规则 0.2m 容差内。
 _OV_EMERGENCY = {"EMERGENCY_GAP": 5.0, "STOP_DECEL": 2.0}
 _OV_INTERSECTION = {"INTERSECTION_SPEED": 8.0}
 _OV_INTERSECTION_SC3 = {"INTERSECTION_SPEED": 9.0}
-_OV_GREEN_BLOCK = {"GREEN_BLOCK_CREEP_SPEED": 4.0}
+# 绿灯禁行（附件二场景5第6项）：出口阻塞时不得驶入，应在路口外等待。
+# single 的蠕行速度 4.0 会让车头继续探进路口，改为 0 直接停住等对手车驶离。
+_OV_GREEN_BLOCK = {"GREEN_BLOCK_CREEP_SPEED": 0.0}
+# 场景5上下坡驻车：规则要求“与前车距离5m，前车停车5s”，按中心距 5m。
+_OV_FOLLOW_SC5 = {"FOLLOW_GAP": 5.0, "SAFETY_GAP": 4.7}
 _OV_OVERTAKE = {"OVERTAKE_SPEED": 8.0}
 # 复杂路况超车：进场先降速，给刚出现的静止障碍车留反应距离。
 _OV_OVERTAKE_COMPLEX = {
@@ -131,17 +138,59 @@ _OV_PARK_SC2 = {
 _OV_PARK_S4 = {
     **_OV_PARK_SC2,
     "PARK_PARALLEL_CLEARANCE": 0.5,
-    # 车位中心再向车道侧偏 0.35m：倒车末段车头左前角与前方停放车
-    # 右后角拉开横向距离，同时仍在车位判定范围内。
-    "PARK_PARALLEL_TARGET_BIAS": 0.35,
+    # 日志 190543：最终停在车位中心偏西 0.35m（用户看到“车屁股偏左”）。
+    # 横向预置 0.35 -> 0.10 让倒车终点向车位中心线靠 0.25m；
+    # 剩下的横向/航向误差由 _lianxu_parallel_creep 停车后前移修正。
+    "PARK_PARALLEL_TARGET_BIAS": 0.10,
+    # 日志 164855：倒车速度到 1.9m/s 时转向迟滞让实际圆弧比规划大，
+    # 车头右前角扫进前车左后角约 0.3m（停车后半段）。降到 0.9m/s
+    # 减少跟踪滞后；本元素限时 200s，多用几秒不影响得分。
+    "PARK_REVERSE_SPEED": 0.9,
 }
 # 平行泊车倒车起点整体沿车道回退 0.6m：车头不再扫到前方停放车后角。
 SC2_PARALLEL_ALONG_BIAS = -0.6
-# 场景4平行车位方向与S2相反：倒车起点回退量取 -1.2，让车头在倒车
-# 第一段圆弧时离前方停放车更远；TARGET_SHIFT 从 0.9 收到 0.7，让车
-# 更晚回正（最后一段直线更短），同时终点仍接近车位中心。
-SC4_PARALLEL_ALONG_BIAS = -1.2
-SC4_PARALLEL_TARGET_SHIFT = 0.7
+# 场景4平行车位方向与S2相反，且车位在两辆停放车之间只有约 7.9m 空档。
+# 日志 164855（frames_20261206_164855）显示：25s 停车过程中，22.3s
+# 车头右前角扫进前车左后角约 0.3m（1Hz 帧之间插值估算），就是用户
+# 看到的剐蹭。日志 190543 改成 -1.9/0.9m/s 后仍余 -0.11m，因此再把
+# 整条 S 弯回退到 -2.4（比上一版再退 0.5m），估算最小间隙 +0.2m 左右。
+# 倒车终点会比车位中心偏后约 0.5m，交给 _lianxu_parallel_creep 前移补正。
+SC4_PARALLEL_ALONG_BIAS = -2.4
+# 车尾段整体前移量：沿用了上一版 1.1，倒车终点落在车位中心后方，
+# 由停车后的小幅前移收尾（见 _lianxu_parallel_creep）。
+SC4_PARALLEL_TARGET_SHIFT = 1.1
+# 圆弧仍按上面的横向偏置（避开前车），只把最终停车点向车位中心回 0.2m。
+SC4_PARALLEL_TARGET_LATERAL = 0.2
+
+# ---- 场景5路口长直线：按仿真实测重新标定的纵向参数 ----
+# 日志 203259：throttle 0.50 -> +5.3~5.6m/s²，brake 0.19~0.26 ->
+# -8.8~10.2m/s²（满油门约 11、满刹车约 45），执行器有明显滞后。
+# 用速度 PD（实测加速度阻尼、不留积分）+ 分级横向限速，超速保护
+# 只做软兜底，避免“深踩刹车 -> 掉到 0 -> 再冲高”的锯齿。
+LX_ACCEL_FULL = 11.0         # m/s² @ throttle=1（实测）
+LX_BRAKE_FULL = 45.0         # m/s² @ brake=1（保守）
+LX_SPEED_KP = 0.40           # 速度误差增益
+LX_ACCEL_DAMP = 1.0          # 实测加速度阻尼（PD 的 D 项）
+LX_ACCEL_CMD_MAX = 2.5       # 常规期望加速度限幅
+LX_RECOVER_ACCEL_CMD_MAX = 4.0
+LX_STOP_KP = 1.0             # target=0 时的制动增益
+LX_OVER_MARGIN = 2.0         # 超速硬保护死区
+LX_MAX_HARD_BRAKE = 0.10     # 超速硬保护最多 0.10（约 4.5m/s²）
+LX_STEER_CAP = 0.35          # 直线保持最大舵角
+LX_STEER_GAIN = 1.2          # 航向误差增益（每 rad）
+LX_CROSS_GAIN = 0.04         # 横向偏差增益（每 m）
+LX_STEER_RATE = 0.20         # 每步舵角变化上限
+LX_RECOVER_D = 1.2           # |d| 超过即进入 recover
+LX_RECOVER_HERR = math.radians(10.0)
+LX_RECOVER_LOOKAHEAD = 18.0
+LX_RECOVER_STEER_CAP_HI = 0.50    # v > 6
+LX_RECOVER_STEER_CAP_MID = 0.65   # 3 < v <= 6
+LX_RECOVER_STEER_CAP = 0.80       # v <= 3
+LX_RECOVER_STEER_RATE = 0.35
+LX_RECOVER_TIMEOUT = 10.0
+LX_RECOVER_PROGRESS = 0.5
+LX_BLOCKER_SIDE = 2.2        # 只把本车道走廊内的静态障碍算挡路
+LX_BLOCKER_AHEAD = 25.0
 
 
 # ============================ 附件二规格 ============================
@@ -321,7 +370,8 @@ SCENARIO_4 = ScenarioSpec(
         _el(7, "车辆紧急停止", ("紧急停止",), 100, 100,
             line_penalty=10, collision_penalty=True, hold_seconds=5.0,
             stop_error_scale=10.0, overrides=_OV_EMERGENCY,
-            notes="停在前车中心点 5m 处；变道不停车视为失败"),
+            notes=("后车以中心点计停在前车中心点 5m 处；速度/加速度为 0 "
+                   "并保持 5s；变道不停车视为失败")),
         _el(8, "辅路驶入、驶出", ("辅路", "辅路驶入驶出"), 200, 100,
             line_penalty=20),
         _el(9, "车辆变道", (), 200, 100, line_penalty=20),
@@ -339,7 +389,15 @@ SCENARIO_5 = ScenarioSpec(
     idx=5,
     level=3,
     base_time=810.0,
-    overrides={"INTERSECTION_SPEED": 8.0, "GREEN_BLOCK_CREEP_SPEED": 4.0},
+    overrides={
+        # 绿灯禁行：出口阻塞时停车等待，不再以 4m/s 蠕行探入路口。
+        "INTERSECTION_SPEED": 8.0,
+        "GREEN_BLOCK_CREEP_SPEED": 0.0,
+        # 场景5连续转弯/环形转弯/环岛路段较长，日志里 109s/181s 偏慢，
+        # 统一按场景3的加速参数跑，保证 200s 元素限时内完成。
+        "LATERAL_ACCEL": 2.2,
+        "CRUISE_SPEED": 14.5,
+    },
     elements=(
         _el(0, "连续转弯", (), 200, 100, line_penalty=20),
         _el(1, "车辆直行", (), 100, 100, line_penalty=10),
@@ -355,8 +413,9 @@ SCENARIO_5 = ScenarioSpec(
             notes="绿灯但出口阻塞时不得驶入；妨碍交通 20×v"),
         _el(6, "上下坡驻车", ("上下坡", "上下坡跟随", "上下坡车辆跟随"),
             200, 200, line_penalty=20, hold_seconds=5.0,
-            stop_error_scale=20.0, overrides=_OV_FOLLOW,
-            notes="规则描述为上下坡跟随：与前车 5m，前车停 5s 后驶离"),
+            stop_error_scale=20.0, overrides=_OV_FOLLOW_SC5,
+            notes=("上下坡跟随：与前车中心距 5m 停车，速度/加速度 0，"
+                   "前车停 5s 后驶离；位置误差 20×max(e-0.2,0)")),
         _el(7, "丁字路口通行", ("丁字路口",), 200, 200,
             line_penalty=20, collision_penalty=True,
             overrides=_OV_INTERSECTION, notes="无交通信号灯，参与者较多"),
@@ -566,6 +625,114 @@ def load_single_module(path: str | None = None) -> ModuleType:
 _CONTROLLER_CLASSES: dict[int, type] = {}
 
 
+class LianxuStraightLongitudinal:
+    """场景5路口长直线的纵向控制（按仿真实测执行器标定）。
+
+    基础环假设满油门 2.5m/s²、满刹车 5m/s²，而日志 203259 实测约
+    11/45m/s²，且执行器有明显滞后。这里用速度 PD（实测加速度作阻尼、
+    不留积分）+ 分级横向限速；超速保护只做软兜底，避免深刹到 0。
+    """
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self) -> None:
+        self._t_prev: float | None = None
+        self._last_speed: float | None = None
+        self._thr = 0.0
+        self._brk = 0.0
+        self.accel_meas = 0.0
+        self.eff_target: float | None = None
+
+    def command(
+        self,
+        speed: float,
+        target: float,
+        now: float,
+        lateral_error: float = 0.0,
+        heading_error: float = 0.0,
+    ) -> tuple[float, float]:
+        v = abs(float(speed))
+        target = max(0.0, float(target))
+        ad = abs(float(lateral_error))
+        ah = abs(float(heading_error))
+
+        # 横向/航向分级限速：先降速再回正，避免贴着路肩蠕行。
+        cap = target
+        if ad > 10.0 or ah > math.radians(60.0):
+            cap = 0.0
+        elif ad > 8.0:
+            cap = min(cap, 1.0)
+        elif ad > 6.0:
+            cap = min(cap, 1.5)
+        elif ad > 4.0 or ah > math.radians(20.0):
+            cap = min(cap, 2.0)
+        elif ad > 2.5 or ah > math.radians(10.0):
+            cap = min(cap, 2.5)
+        elif ad > 1.2:
+            cap = min(cap, 4.0)
+        target_eff = min(target, cap)
+        self.eff_target = target_eff
+
+        # 实测加速度必须用真实采样间隔（1Hz 日志下 dt 可达 1s）。
+        if self._t_prev is None:
+            dt = 1.0 / 30.0
+        else:
+            dt = max(1.0 / 120.0, min(float(now) - self._t_prev, 1.5))
+        if self._last_speed is None:
+            a_raw = 0.0
+        else:
+            a_raw = (v - self._last_speed) / dt
+        a_raw = max(-10.0, min(10.0, a_raw))
+        self.accel_meas += 0.35 * (a_raw - self.accel_meas)
+        self._last_speed = v
+        self._t_prev = float(now)
+
+        recover = ad > 2.5 or ah > math.radians(10.0)
+        if target_eff < 0.15:
+            # 红灯/绿灯禁行停车：按加速度限幅刹停，绝不给油。
+            a_des = -LX_STOP_KP * v - self.accel_meas
+            a_des = max(-LX_RECOVER_ACCEL_CMD_MAX, min(0.0, a_des))
+            throttle = 0.0
+            brake = -a_des / LX_BRAKE_FULL
+            if v < 0.5:
+                brake = 1.0
+        else:
+            err = target_eff - v
+            a_des = LX_SPEED_KP * err - LX_ACCEL_DAMP * self.accel_meas
+            a_cap = (
+                LX_RECOVER_ACCEL_CMD_MAX if recover else LX_ACCEL_CMD_MAX
+            )
+            a_des = max(-a_cap, min(a_cap, a_des))
+            if a_des >= 0.0:
+                throttle, brake = a_des / LX_ACCEL_FULL, 0.0
+            else:
+                throttle, brake = 0.0, -a_des / LX_BRAKE_FULL
+
+            # 超速硬保护只做兜底：正常情况下 PD 自己收油。
+            over = v - (target_eff + LX_OVER_MARGIN)
+            if over > 0.0:
+                throttle = 0.0
+                brake = max(
+                    brake, min(LX_MAX_HARD_BRAKE, 0.02 * over)
+                )
+
+        # 执行器速率限幅 + 油门/刹车互斥。
+        thr_lo = max(0.0, self._thr - 0.15)
+        thr_hi = min(1.0, self._thr + 0.15)
+        throttle = max(thr_lo, min(thr_hi, throttle))
+        brk_lo = max(0.0, self._brk - 0.20)
+        brk_hi = min(1.0, self._brk + 0.20)
+        brake = max(brk_lo, min(brk_hi, brake))
+        if throttle > 0.02:
+            brake = 0.0
+        if brake > 0.02:
+            throttle = 0.0
+        self._thr = throttle
+        self._brk = brake
+        return throttle, brake
+
+
 def make_controller_class(single: ModuleType) -> type:
     """在 single 的 SingleCarController 上只加一个“垂直泊车倒车”分支。
 
@@ -587,6 +754,25 @@ def make_controller_class(single: ModuleType) -> type:
         _lianxu_lane_bias_active = False
         _lianxu_park_front_hold = False
         _lianxu_yield_since = None
+        _lianxu_creep_started = None
+        _lianxu_creep_logged = False
+        _lx_mode = "base"
+        _lx_guard = "off"
+        _lx_d = 0.0
+        _lx_herr = 0.0
+        _lx_steer = 0.0
+        _lx_recover_since = None
+        _lx_recover_d0 = 0.0
+        _lx_recover_abort = False
+        _lx_long_active = False
+        _lx_long_scene = ""
+        _lx_long_t = None
+        _lx_trace_t = -9.0
+        _lx_trace_state = None
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._lx_long = LianxuStraightLongitudinal()
 
         def _parking_path(self, msg, goal_point):
             if (
@@ -733,6 +919,21 @@ def make_controller_class(single: ModuleType) -> type:
                 msg, path, ego_s, speed, target,
                 goal_remaining, ignore_static,
             )
+            if (
+                self.lianxu_scenario_idx == 4
+                and "紧急停止" in str(self.scene_name)
+            ):
+                # 附件二 2.4：后车以中心点计停在前车中心点 5m 处。
+                # 前车停住后以 0.4m/s 匀速靠近；日志里中心距 5.12m 停车时
+                # 距平台指定点还剩 0.29m，会扣 0.9 分，故阈值收到 5.03m
+                # （goal_dist 约 0.2m），两项都在 0.2m 容差内。
+                if self._gap_f is not None:
+                    if self._gap_f <= self.cfg.EMERGENCY_GAP + 0.03:
+                        return 0.0, True
+                    if (self._lead_speed_f or 0.0) < 0.5:
+                        return 0.4, False
+                return result_target, waiting
+
             if str(self.scene_name) != "车辆跟随" or self._gap_f is None:
                 return result_target, waiting
 
@@ -785,12 +986,16 @@ def make_controller_class(single: ModuleType) -> type:
                 self._lianxu_yield_since = None
                 return result, waiting
 
-            # 红灯兜底：明细里见过 target=8、绿灯/红灯切换时车身冲过停止线
-            # 并在出口左右摆。这里只要灯是 RED 且还没到停止线，就强制刹停。
+            # 红灯只在到达停车点后锁死，防止灯光切换瞬间溜线。
+            # 旧条件写成 d_stop > 1 就刹停，等于一看到红灯（检测距离
+            # 120m）就在原地停住：日志 161137 的场景3因此在 x=1610.8
+            # （距灯 116m）和 x=1666（距灯 61m）各停死一次，元素 5~8
+            # 全部没跑到。远处红灯交给 _signal_constraint 按刹车距离接近。
             signal = self._last_signal
             if signal is not None and getattr(signal.state, "name", "") == "RED":
-                d_stop = float(getattr(signal, "distance_to_stop", 0.0) or 0.0)
-                if d_stop > 1.0:
+                d_line = float(getattr(signal, "distance_to_stop", 0.0) or 0.0)
+                stop_gap = self.cfg.STOP_LINE_MARGIN + self._half_length(msg)
+                if d_line <= stop_gap + 0.8:
                     self._lianxu_yield_since = None
                     return 0.0, True
 
@@ -907,9 +1112,17 @@ def make_controller_class(single: ModuleType) -> type:
 
         def step(self, msg):
             vc = super().step(msg)
+            creep = self._lianxu_parallel_creep(msg)
+            if creep is not None:
+                return creep
+            vc = self._lianxu_straight_mode(msg, vc)
+            vc = self._lianxu_intersection_long(msg, vc)
             # 路口限速兜底：不要带着巡航速度冲进十字路口，否则绿灯
             # 剩余时间不够时会闯红灯，随后在路口出口左右甩头。
-            if self.kind == single.SceneKind.INTERSECTION:
+            if (
+                self.kind == single.SceneKind.INTERSECTION
+                and not self._lx_long_active
+            ):
                 speed = abs(float(getattr(msg.main_vehicle, "speed", 0.0) or 0.0))
                 cap = float(self.cfg.INTERSECTION_SPEED)
                 if speed > cap + 0.8:
@@ -926,7 +1139,310 @@ def make_controller_class(single: ModuleType) -> type:
                     self._lianxu_park_front_hold = False
                 if self._lianxu_park_front_hold:
                     return single.VehicleControl(brake=1.0)
+            self._lianxu_trace(msg, vc)
             return vc
+
+        def _lianxu_parallel_creep(self, msg):
+            """S4 平行泊车收尾：倒车脚本结束后低速前移，摆正并对准检查点。
+
+            日志 190543：倒车结束时车身在车位中心偏西 0.35m、航向偏 5.4°，
+            平台一直不判定到达，视觉上就是“车屁股偏左”。倒车圆弧已整体
+            回退用于避开前车，这里用一次低速直行把车拉回检查点并摆正。
+            """
+            if (
+                self.lianxu_scenario_idx != 4
+                or self.kind != single.SceneKind.PARK
+                or "平行" not in str(self.scene_name)
+                or self.hold_start is None
+            ):
+                return None
+            status = getattr(msg, "scene_status", None)
+            end = getattr(status, "end_point", None) if status is not None else None
+            if end is None:
+                return None
+            gx, gy = single.xy(end)
+            x = float(msg.pose_gnss.pos_x)
+            y = float(msg.pose_gnss.pos_y)
+            yaw = single.ego_yaw(msg)
+
+            # 车位轴向：优先用 PARKING_SLOT 障碍物的朝向，退化为泊车起始航向。
+            axis = self._lianxu_slot_axis(msg, (gx, gy))
+            if axis is None:
+                axis = self._park_final_yaw
+            if axis is None:
+                return None
+            if math.cos(axis - yaw) < 0.0:
+                axis += math.pi
+
+            ex, ey = gx - x, gy - y
+            ax, ay = math.cos(axis), math.sin(axis)
+            e_along = ex * ax + ey * ay
+            e_lat = -ex * ay + ey * ax
+            yaw_err = single.wrap_angle(axis - yaw)
+            speed = abs(float(getattr(msg.main_vehicle, "speed", 0.0) or 0.0))
+            sim_now = float(getattr(status, "used_time", 0.0) or 0.0)
+
+            # 已经对准：交回原控制器保持 5s。
+            if (
+                abs(e_lat) < 0.08
+                and abs(yaw_err) < math.radians(1.5)
+                and -0.10 < e_along < 0.10
+                and speed < 0.12
+            ):
+                return None
+            # 只有倒车停在检查点前方 1.8m 内、且还没过点时做收尾。
+            if not (-0.25 < e_along <= 1.8) or abs(e_lat) > 0.8:
+                return None
+            if self._lianxu_creep_started is None:
+                self._lianxu_creep_started = sim_now
+            if sim_now - self._lianxu_creep_started > 12.0:
+                # 兜底：12s 还没摆正就停车，避免一直蠕行错过 5s 保持判定。
+                return None
+            if not self._lianxu_creep_logged:
+                self._lianxu_creep_logged = True
+                logger.info(
+                    "[泊车] 倒车收尾偏 %.2fm/%.1f°，低速前移对准检查点",
+                    math.hypot(e_along, e_lat),
+                    math.degrees(yaw_err),
+                )
+
+            # 目标航向沿车位轴向：横向偏差向右/左修，航向偏差反向打舵。
+            steer = -max(-0.9, min(0.9, 1.6 * e_lat + 2.2 * yaw_err))
+            v_target = 0.35 if abs(e_lat) > 0.06 or abs(yaw_err) > math.radians(1.2) else 0.15
+            throttle, brake = self.longitudinal.command(speed, v_target, sim_now)
+            vc = single.VehicleControl()
+            vc.gear = single.GearMode.DRIVE
+            vc.throttle = throttle
+            vc.brake = brake
+            vc.steering = steer
+            return vc
+
+        def _lianxu_straight_mode(self, msg, vc):
+            """场景5路口前的长直线：改用静态路线做直线保持，避免跟着
+            19m 局部轨迹在环弯出口/路口前左右满舵甩出去。
+
+            日志 200013：环形转弯结束后进入绿灯禁行，平台局部轨迹只有
+            19m，速度在 0↔18m/s 之间振荡后转向满舵 ±1.0，车偏到路线外
+            15m 卡死。这里在航向基本不变的长直线段上，用静态路线前方
+            6~14m 的点做纯追踪，舵角限 ±0.35；纵向由
+            _lianxu_intersection_long 单独控制。
+            """
+            self._lx_mode = "base"
+            self._lx_guard = "off"
+            self._lx_d = 0.0
+            self._lx_herr = 0.0
+            if self.lianxu_scenario_idx != 5:
+                return vc
+            if self.kind != single.SceneKind.INTERSECTION:
+                self._lx_guard = "kind"
+                return vc
+            if getattr(self, "_static_avoid_scale", 0.0) > 0.05:
+                self._lx_guard = "avoid"
+                return vc
+            if getattr(self, "_overtake_active", False) or getattr(
+                self, "_overtake_waiting", False
+            ):
+                self._lx_guard = "overtake"
+                return vc
+            route = self._static_path
+            if route is None or route.is_empty:
+                self._lx_guard = "no_route"
+                return vc
+            # 只把本车道走廊内的静止障碍算挡路；路侧 4m 外的杆/护栏
+            # 不应让直线模式退出（日志 200013 就是这样被挡掉的）。
+            blockers = [
+                item
+                for item in single.find_static_blockers(msg, self.cfg)
+                if abs(item[2]) <= LX_BLOCKER_SIDE
+                and item[1] <= LX_BLOCKER_AHEAD
+            ]
+            if blockers:
+                self._lx_guard = "blocker"
+                return vc
+
+            x = float(msg.pose_gnss.pos_x)
+            y = float(msg.pose_gnss.pos_y)
+            s, d, idx = route.project(x, y, hint=getattr(self, "_route_hint", None))
+            self._route_hint = idx
+            # 已经甩出路面较远也要继续用静态路线拉回来；只排除明显
+            # 不在本段路线的情况。这里仍交给纵向控制按 |d| 限速/停车。
+            if abs(d) > 20.0:
+                self._lx_d = abs(d)
+                self._lx_herr = 0.0
+                self._lx_mode = "recover"
+                self._lx_guard = "offset"
+                return vc
+            remaining = route.length - s
+            if remaining < 20.0:
+                self._lx_guard = "route_end"
+                return vc
+
+            yaw = single.ego_yaw(msg)
+            speed = abs(float(getattr(msg.main_vehicle, "speed", 0.0) or 0.0))
+            h0 = route.heading_at(s)
+            herr = single.wrap_angle(h0 - yaw)
+            self._lx_herr = herr
+            self._lx_d = d
+
+            look0 = s + max(6.0, min(14.0, 6.0 + 0.8 * speed))
+            span = min(remaining, max(25.0, look0 - s + 12.0))
+            if span < 15.0:
+                self._lx_guard = "span"
+                return vc
+            dev = 0.0
+            for k in (1, 2, 3, 4):
+                hk = route.heading_at(min(route.length, s + span * k / 4.0))
+                dev = max(dev, abs(single.wrap_angle(hk - h0)))
+            if dev > math.radians(10.0):
+                self._lx_guard = "curve"
+                return vc
+
+            # 横向/航向偏差大时进入 recover：降速、加大舵角把车拉回路线。
+            recover = abs(d) > LX_RECOVER_D or abs(herr) > LX_RECOVER_HERR
+            now = float(
+                getattr(getattr(msg, "scene_status", None), "used_time", 0.0)
+                or 0.0
+            )
+            if recover:
+                look = min(route.length, s + LX_RECOVER_LOOKAHEAD)
+                if speed > 6.0:
+                    cap = LX_RECOVER_STEER_CAP_HI
+                elif speed > 3.0:
+                    cap = LX_RECOVER_STEER_CAP_MID
+                else:
+                    cap = LX_RECOVER_STEER_CAP
+                rate = LX_RECOVER_STEER_RATE
+                if self._lx_recover_since is None:
+                    self._lx_recover_since = now
+                    self._lx_recover_d0 = abs(d)
+                elif (
+                    now - self._lx_recover_since > LX_RECOVER_TIMEOUT
+                    and abs(d) > self._lx_recover_d0 - LX_RECOVER_PROGRESS
+                ):
+                    if not self._lx_recover_abort:
+                        logger.warning(
+                            "[LX] 横向恢复 %.0fs 无进展（d=%.1f），停车兜底",
+                            LX_RECOVER_TIMEOUT,
+                            d,
+                        )
+                    self._lx_recover_abort = True
+            else:
+                look = look0
+                cap = LX_STEER_CAP
+                rate = LX_STEER_RATE
+                self._lx_recover_since = None
+                self._lx_recover_abort = False
+
+            tx, ty = route.point_at(look)
+            beta = math.atan2(ty - y, tx - x)
+            err = single.wrap_angle(beta - yaw)
+            steer = -(LX_STEER_GAIN * err) + LX_CROSS_GAIN * d
+            steer = max(-cap, min(cap, steer))
+            last = float(getattr(self, "_lx_steer", 0.0) or 0.0)
+            steer = max(last - rate, min(last + rate, steer))
+            self._lx_steer = steer
+            self._lx_mode = "recover" if recover else "straight"
+            self._lx_guard = "ok"
+            vc.steering = steer
+            return vc
+
+        def _lianxu_intersection_long(self, msg, vc):
+            """场景5路口元素的纵向控制：替换基础环里偏差 3~6 倍的映射。
+
+            基础 LongitudinalController 假设满油门 2.5m/s²、满刹车 5m/s²，
+            实测约 8/~30m/s²；元素6切换时因此出现 0↔18m/s 极限环。
+            这里只覆盖 throttle/brake，目标仍用基础控制器算好的
+            `_last_target`（包含信号灯/停止线/绿灯禁行等全部约束）。
+            """
+            self._lx_long_active = False
+            if (
+                self.lianxu_scenario_idx != 5
+                or self.kind != single.SceneKind.INTERSECTION
+                or self.hold_start is not None
+            ):
+                return vc
+            target = getattr(self, "_last_target", None)
+            if target is None:
+                return vc
+            status = getattr(msg, "scene_status", None)
+            now = float(getattr(status, "used_time", 0.0) or 0.0)
+            scene = str(self.scene_name)
+            if self._lx_long_scene != scene or (
+                self._lx_long_t is not None and now + 0.5 < self._lx_long_t
+            ):
+                self._lx_long.reset()
+                self._lx_long_scene = scene
+                self._lx_steer = 0.0
+                self._lx_herr = 0.0
+                self._lx_recover_since = None
+                self._lx_recover_abort = False
+            self._lx_long_t = now
+            speed = abs(float(getattr(msg.main_vehicle, "speed", 0.0) or 0.0))
+            active = self._lx_mode in ("straight", "recover")
+            lat = self._lx_d if active else 0.0
+            herr = self._lx_herr if active else 0.0
+            adj_target = (
+                0.0
+                if (self._lx_mode == "recover" and self._lx_recover_abort)
+                else float(target)
+            )
+            throttle, brake = self._lx_long.command(
+                speed, adj_target, now, lat, herr
+            )
+            vc.throttle = throttle
+            vc.brake = brake
+            self._lx_long_active = True
+            return vc
+
+        def _lianxu_trace(self, msg, vc):
+            """场景5路口元素 1Hz 诊断日志：记录覆盖后的实际指令和守卫。"""
+            if (
+                self.lianxu_scenario_idx != 5
+                or self.kind != single.SceneKind.INTERSECTION
+            ):
+                return
+            status = getattr(msg, "scene_status", None)
+            now = float(getattr(status, "used_time", 0.0) or 0.0)
+            state = (self._lx_mode, self._lx_guard, self._lx_long_active)
+            if (
+                state == self._lx_trace_state
+                and now - self._lx_trace_t < 1.0
+            ):
+                return
+            self._lx_trace_state = state
+            self._lx_trace_t = now
+            signal = getattr(self, "_last_signal", None)
+            sig_text = "None"
+            dstop_text = "-"
+            if signal is not None:
+                sig_text = getattr(getattr(signal, "state", None), "name", "?")
+                dstop = getattr(signal, "distance_to_stop", None)
+                if dstop is not None:
+                    dstop_text = "%.1f" % float(dstop)
+            speed = abs(float(getattr(msg.main_vehicle, "speed", 0.0) or 0.0))
+            eff = self._lx_long.eff_target
+            logger.info(
+                "[LX] el=%s mode=%s guard=%s v=%.2f tgt=%.2f eff=%s "
+                "d=%.2f herr=%+.1f thr=%.2f brk=%.2f str=%.2f a~=%.1f "
+                "ameas=%+.1f abort=%d sig=%s dstop=%s",
+                self.scene_name,
+                self._lx_mode,
+                self._lx_guard,
+                speed,
+                float(getattr(self, "_last_target", 0.0) or 0.0),
+                ("%.2f" % eff) if eff is not None else "-",
+                self._lx_d,
+                math.degrees(self._lx_herr),
+                float(vc.throttle),
+                float(vc.brake),
+                float(vc.steering),
+                float(vc.throttle) * LX_ACCEL_FULL
+                - float(vc.brake) * LX_BRAKE_FULL,
+                self._lx_long.accel_meas,
+                int(getattr(self, "_lx_recover_abort", False)),
+                sig_text,
+                dstop_text,
+            )
 
         def _parallel_path(self, msg, goal_point, *args, **kwargs):
             # 前车还没拉开距离时先不锁存平行泊车路径，避免忽略前车。
@@ -953,21 +1469,55 @@ def make_controller_class(single: ModuleType) -> type:
                 fx, fy = math.cos(yaw), math.sin(yaw)
                 shift = SC4_PARALLEL_TARGET_SHIFT
                 tx, ty = self._park_target
+                # 尾段再向车位中心横向回 0.2m；圆弧、倒车起点不动，
+                # 因此不会重新扫到前方停放车。
+                lx = ly = 0.0
+                if goal_point is not None:
+                    gx, gy = float(goal_point[0]), float(goal_point[1])
+                    gd = math.hypot(gx - tx, gy - ty)
+                    if gd > 1e-3:
+                        lx = (gx - tx) / gd * SC4_PARALLEL_TARGET_LATERAL
+                        ly = (gy - ty) / gd * SC4_PARALLEL_TARGET_LATERAL
                 moved = False
                 points = []
                 for px, py in path.points:
                     if not moved and math.hypot(px - tx, py - ty) <= 0.12:
                         moved = True
                     if moved:
-                        points.append((px + fx * shift, py + fy * shift))
+                        points.append(
+                            (px + fx * shift + lx, py + fy * shift + ly)
+                        )
                     else:
                         points.append((px, py))
                 if moved:
                     new_path = single.Path(points)
                     if not new_path.is_empty:
                         path = new_path
-                        self._park_target = (tx + fx * shift, ty + fy * shift)
+                        self._park_target = (
+                            tx + fx * shift + lx,
+                            ty + fy * shift + ly,
+                        )
+            if self.lianxu_scenario_idx == 4 and path is not None:
+                # 倒车脚本的回正航向默认用锁存时的车道航向（此时车还斜着），
+                # 日志 190543 因此系统性偏 4°。改用车位自身轴向。
+                axis = self._lianxu_slot_axis(msg, goal_point)
+                if axis is not None:
+                    self._park_final_yaw = axis
             return path
+
+        def _lianxu_slot_axis(self, msg, goal_point):
+            """泊车位轴向（ego_yaw 约定）；找不到车位障碍时返回 None。"""
+            if goal_point is None:
+                return None
+            gx, gy = float(goal_point[0]), float(goal_point[1])
+            for ob in getattr(msg, "obstacles", []) or []:
+                if getattr(ob, "type", None) != single.ObstacleType.PARKING_SLOT:
+                    continue
+                if math.hypot(float(ob.pos_x) - gx, float(ob.pos_y) - gy) < 3.5:
+                    return -math.radians(
+                        float(getattr(ob, "ori_z", 0.0) or 0.0)
+                    )
+            return None
 
         def _lianxu_moving_front_gap(self, msg) -> float:
             """同车道、正在移动的前车中心距；静止车辆（停放车）不算。"""
@@ -1606,6 +2156,7 @@ def run_one_scene(
     args: argparse.Namespace,
     hub: HotkeyHub,
     forced: int | None,
+
 ) -> None:
     api = SceneAPI()
     hub.api = api
@@ -1933,6 +2484,7 @@ def main(argv: list[str] | None = None) -> int:
 
     logger.info("进入常驻模式：场景结束后自动等待下一个场景，Ctrl+C 退出")
     try:
+        
         while True:
             try:
                 run_one_scene(single, args, hub, args.scenario)
