@@ -168,7 +168,11 @@ SC4_PARALLEL_TARGET_LATERAL = 0.2
 # 用速度 PD（实测加速度阻尼、不留积分）+ 分级横向限速，超速保护
 # 只做软兜底，避免“深踩刹车 -> 掉到 0 -> 再冲高”的锯齿。
 LX_ACCEL_FULL = 11.0         # m/s² @ throttle=1（实测）
-LX_BRAKE_FULL = 45.0         # m/s² @ brake=1（保守）
+LX_BRAKE_FULL = 45.0         # 巡航 PD 用（保守）
+# 停车分支单独标定：日志 132326 的帧位移显示 6.18m/s 到 0 走 8.5m
+# （约 2.25m/s²），当时 brk=0.09 —— 满刹车实际约 25。若仍按 45 换算，
+# 每次停车刹车只实现一半，斑马线前刹不住、冲过停止线。
+LX_STOP_BRAKE_FULL = 22.0    # m/s² @ brake=1（停车分支实测，留余量）
 LX_SPEED_KP = 0.40           # 速度误差增益
 LX_ACCEL_DAMP = 1.0          # 实测加速度阻尼（PD 的 D 项）
 LX_ACCEL_CMD_MAX = 2.5       # 常规期望加速度限幅
@@ -189,8 +193,72 @@ LX_RECOVER_STEER_CAP = 0.80       # v <= 3
 LX_RECOVER_STEER_RATE = 0.35
 LX_RECOVER_TIMEOUT = 10.0
 LX_RECOVER_PROGRESS = 0.5
+LX_RECOVER_HERR_PROGRESS = math.radians(5.0)  # 航向误差改善 5° 也算进展
 LX_BLOCKER_SIDE = 2.2        # 只把本车道走廊内的静态障碍算挡路
 LX_BLOCKER_AHEAD = 25.0
+
+# ---- 场景5绿灯禁行：连续横向控制 + 失效安全（日志 102149） ----
+# 旧逻辑在 |d|>1.2m / |herr|>10° 时把前视 14->18m、舵角上限 0.35->0.5/0.65/0.8
+# 同时硬切换，纵向目标 8->4->2.5->2->0 也同步跳变，形成阈值极限环；
+# recover 10s 无进展又把目标永久置 0，车停住后打舵不产生横摆 -> 自锁。
+# 这里改用单一连续律：自适应前视 + 横摆阻尼 + 横摆率/侧向加速度物理限幅
+# + 时间型转向速率限制，纵向用连续限速并保留 1m/s 蠕行回正能力。
+# 转向->曲率按泊车标定近似 kappa≈steer/4.05（steer=1 对应 R≈4.05m）。
+LX_GB_LATERAL_V2 = True          # 总开关，置 False 恢复旧横向逻辑
+# 实跑 161856：5~8m/s 时 0.2 舵角就能产生 15~25°/s 横摆，一次修正直接冲过
+# 中心线（d 到 ±5.9m）。这里把前视拉长、增益和横摆率上限大幅调低，
+# 并把本段速度压到 5m/s；宁可慢一点，也不要再左右冲。
+LX_GB_SPEED_CAP = 5.0            # 本元素最高目标速度
+LX_GB_LOOK_MIN = 8.0
+LX_GB_LOOK_GAIN = 1.2
+LX_GB_LOOK_MAX = 20.0
+LX_GB_LOOK_RECOVER_MIN = 10.0
+LX_GB_LOOK_RECOVER_MAX = 24.0
+LX_GB_K_PSI = 0.35               # 航向误差增益（每 rad）
+LX_GB_K_D = 0.02                 # 横向偏差增益（每 m，d>0=车在路径左侧）
+LX_GB_K_YAW = 0.20               # 横摆阻尼基准
+LX_GB_YAW_RATE_MAX = 0.10        # rad/s，约 5.7°/s
+LX_GB_LAT_ACCEL_MAX = 1.0        # m/s²
+LX_GB_STEER_CAP_MIN = 0.06
+LX_GB_STEER_CAP_MAX = 0.60
+LX_GB_STEER_RATE_PS = 0.8        # 正常舵角变化上限（每秒）
+LX_GB_STEER_RATE_RECOVER_PS = 0.6
+LX_GB_RECOVER_D = 1.5            # 带迟滞的 recover 进入阈值
+LX_GB_RECOVER_HERR = math.radians(15.0)
+LX_GB_EXIT_D = 0.7
+LX_GB_EXIT_HERR = math.radians(7.0)
+LX_GB_EXIT_HOLD = 0.5
+LX_GB_CAP_D_GAIN = 2.0           # 每 m 横向偏差降低的目标速度
+LX_GB_CAP_H_GAIN = 0.10          # 每度航向误差降低的目标速度
+LX_GB_CAP_MIN = 0.8
+LX_GB_CREEP = 1.0                # 横向回正最小蠕行速度（基础目标>0.2 时）
+LX_GB_CAP_SLEW_DOWN = 3.0        # 目标速度下降斜率（m/s²）
+LX_GB_CAP_SLEW_UP = 1.5          # 目标速度上升斜率（m/s²）
+LX_ABORT_CREEP = 1.0             # 旧 abort 路径的安全蠕行目标（不再置 0）
+LX_MAX_FALLBACK_BRAKE = 0.10     # 路口限速兜底，约 4.5m/s²（原 0.35 太硬）
+
+# 绿灯禁行（附件二场景5第6项）：第一个绿灯不通行，在停止线前等，红灯后
+# 的第二个绿灯再通过，避免驶入被堵塞的路口；第二个绿灯里出口仍阻塞则
+# 继续等，畅通即通过。single.downstream_blocked 只看停止线后 18m；实跑里
+# 出口约 43m 处停着两辆车，基础逻辑没看到。这里把出口走廊扩到 50m、
+# 横向 ±3m。
+LX_GB_EXIT_HORIZON = 50.0
+LX_GB_EXIT_LATERAL = 3.0
+LX_GB_EXIT_SPEED = 0.8       # 障碍速度低于该值视为“阻塞”（对手车驶离后不再拦）
+# 信号灯偶发丢帧宽限：日志 190301 在距停止线 5.7m、车速 6m/s 时
+# sig=None 单帧，绿灯禁行的目标速度从 0 直接放回 8m/s，车以 7.8m/s
+# 冲过停止线，最后堵在路口中间。丢失信号灯时沿用最近一次有效信号，
+# 在宽限期内继续按“出口阻塞”拦停；宽限期只需覆盖执行器刹停时间。
+LX_GB_SIG_HOLD = 2.0
+# 绿灯禁行等待阶段接近：实跑执行器滞后明显（日志 192206：目标 5.3m/s 时
+# 0.9s 内车速从 2.6 冲到 8.5，目标 0 后仍冲过停止线），运动学曲线跟不上。
+# 等待不赶时间，按距离把目标速度压得很低，末段直接踩死刹车：
+# 30m 内 ≤2.0m/s，12m 内 ≤1.2m/s，距停车点 1m 内硬制动。
+LX_GB_WAIT_FAR = 30.0
+LX_GB_WAIT_FAR_SPEED = 2.0
+LX_GB_WAIT_NEAR = 12.0
+LX_GB_WAIT_NEAR_SPEED = 1.2
+LX_GB_WAIT_STOP_GAP = 1.0
 
 
 # ============================ 附件二规格 ============================
@@ -674,16 +742,20 @@ class LianxuStraightLongitudinal:
         target_eff = min(target, cap)
         self.eff_target = target_eff
 
-        # 实测加速度必须用真实采样间隔（1Hz 日志下 dt 可达 1s）。
+        # 实测加速度只用可信采样：dt 过小/过大或单帧速度变化 >12m/s 时
+        # 视为平台重定位/执行器滞后，不参与求导（日志 102149 元素切换时
+        # 速度 13.3->2.76 曾被旧逻辑当成 -10m/s² 并放大成速度锯齿）。
+        # 允许 1Hz 采样（测试与实跑日志都有），但限幅 ±6、低通 0.25。
         if self._t_prev is None:
             dt = 1.0 / 30.0
         else:
-            dt = max(1.0 / 120.0, min(float(now) - self._t_prev, 1.5))
+            dt = float(now) - self._t_prev
         if self._last_speed is None:
             a_raw = 0.0
+        elif 1.0 / 120.0 <= dt <= 1.5 and abs(v - self._last_speed) <= 12.0:
+            a_raw = max(-8.0, min(8.0, (v - self._last_speed) / dt))
         else:
-            a_raw = (v - self._last_speed) / dt
-        a_raw = max(-10.0, min(10.0, a_raw))
+            a_raw = 0.0
         self.accel_meas += 0.35 * (a_raw - self.accel_meas)
         self._last_speed = v
         self._t_prev = float(now)
@@ -691,15 +763,24 @@ class LianxuStraightLongitudinal:
         recover = ad > 2.5 or ah > math.radians(10.0)
         if target_eff < 0.15:
             # 红灯/绿灯禁行停车：按加速度限幅刹停，绝不给油。
-            a_des = -LX_STOP_KP * v - self.accel_meas
+            # 减速度阻尼只保留“仍在加速”时的那一半：实测已经在减速时
+            # 再减去 accel_meas 会削弱刹车，日志 104235 就是这样在停车点
+            # 前 3m 只刹到 ~1m/s²，最后冲过斑马线。
+            a_des = -LX_STOP_KP * v - max(self.accel_meas, 0.0)
             a_des = max(-LX_RECOVER_ACCEL_CMD_MAX, min(0.0, a_des))
             throttle = 0.0
-            brake = -a_des / LX_BRAKE_FULL
+            brake = -a_des / LX_STOP_BRAKE_FULL
             if v < 0.5:
                 brake = 1.0
         else:
             err = target_eff - v
             a_des = LX_SPEED_KP * err - LX_ACCEL_DAMP * self.accel_meas
+            if err > 0.0 and target_eff < 2.5:
+                # 停车/蠕行阶段实测减速度不能再经阻尼变成额外油门：
+                # 目标 0.5m/s 且 accel_meas 仍是 -2.5 时会把车从 0 弹到
+                # 2.3m/s，直接冲过斑马线（日志 112921）。正常巡航/扰动
+                # 恢复保持原阻尼律。
+                a_des = min(a_des, LX_SPEED_KP * err)
             a_cap = (
                 LX_RECOVER_ACCEL_CMD_MAX if recover else LX_ACCEL_CMD_MAX
             )
@@ -763,12 +844,35 @@ def make_controller_class(single: ModuleType) -> type:
         _lx_steer = 0.0
         _lx_recover_since = None
         _lx_recover_d0 = 0.0
+        _lx_recover_h0 = 0.0
         _lx_recover_abort = False
         _lx_long_active = False
         _lx_long_scene = ""
         _lx_long_t = None
         _lx_trace_t = -9.0
         _lx_trace_state = None
+        # 绿灯禁行专用连续横向控制状态
+        _lx_lateral_active = False
+        _lx_gb_scene = ""
+        _lx_gb_last_t = None
+        _lx_gb_last_yaw = None
+        _lx_gb_yaw_rate = 0.0
+        _lx_gb_recover = False
+        _lx_gb_exit_hold = 0.0
+        _lx_gb_cap_slew = None
+        _lx_gb_warned = False
+        _lx_gb_cleared = False
+        _lx_gb_d_stop = 0.0
+        _lx_gb_blocked = False
+        _lx_gb_seen_red = False
+        _lx_gb_sig_cache = None
+        _lx_gb_sig_scene = ""
+        _lx_gb_sig_t = -1.0
+        # 本元素锁存的入口停止线 + 是否已越线：不跟随平台中途重选
+        # 的灯/停止线，避免 `_sig_latch_passed` 提前置位放行。
+        _lx_gb_line_s = None
+        _lx_gb_passed = False
+        _lx_gb_hard_stop = False
 
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
@@ -970,9 +1074,212 @@ def make_controller_class(single: ModuleType) -> type:
             if self.lianxu_scenario_idx == 4 and "十字路口" in str(self.scene_name):
                 self._last_signal = None
                 return target, False
-            return super()._signal_constraint(
+            # 绿灯禁行：信号约束完全由 _lx_gb_signal_constraint 接管。
+            # 先关掉基础控制器的“首绿蠕行等下一个红灯”行为，改由
+            # _lx_gb_signal_constraint 用自己的 _lx_gb_seen_red 状态实现
+            # “第一个绿灯不通行、等第二个绿灯再走”；调用 super 只为取到
+            # _last_signal / _sig_latch_passed 等状态。
+            is_gb = (
+                self.lianxu_scenario_idx == 5
+                and self.kind == single.SceneKind.INTERSECTION
+                and "禁行" in str(self.scene_name)
+            )
+            if is_gb:
+                self._gb_seen_red = True
+            result, waiting = super()._signal_constraint(
                 msg, path, measure_path, measure_s, ego_s, speed, target
             )
+            if is_gb:
+                result, waiting = self._lx_gb_signal_constraint(
+                    msg, measure_path, measure_s, speed, target
+                )
+            return result, waiting
+
+        def _lx_gb_signal_constraint(
+            self, msg, measure_path, measure_s, speed, target
+        ):
+            """绿灯禁行：第一个绿灯不通行，等第二个绿灯再通过，避免堵塞。
+
+            规则（附件二 2.25 / 连续场景5 元素6）：
+            - 红灯车头需停在停止线 0~3m 内，否则扣 20；
+            - 绿灯驶入路口妨碍交通扣 20×v；
+            - 对手车辆“短暂停留后驶离或消失，之后选手车辆可继续通行”。
+
+            策略：第一个绿灯（还没见过红灯）一律在停止线前等，等红灯后
+            的第二个绿灯再走；第二个绿灯里若出口仍阻塞则继续等，畅通即
+            通过。停稳即放行，不再需要“停稳 1s”这类容易卡死的判定。
+            停止线以本元素首次见灯时的线为准锁存，不跟随平台中途重选；
+            临近路口信号灯短时丢帧也不放行。
+            """
+            cfg = self.cfg
+            self._lx_gb_hard_stop = False
+            signal = self._last_signal
+            now = float(
+                getattr(getattr(msg, "scene_status", None), "used_time", 0.0)
+                or 0.0
+            )
+            scene = str(self.scene_name)
+            half = self._half_length(msg)
+            if signal is not None:
+                self._lx_gb_sig_cache = signal
+                self._lx_gb_sig_scene = scene
+                self._lx_gb_sig_t = now
+                # 首见灯时锁存入口停止线，之后不再跟随平台重选的灯/线。
+                # 日志 191536：接近路口时 find_signal 换了一条更近的线，
+                # 基础控制器的 _sig_latch_passed 在车头距入口线还有约
+                # 7m 时就被置位，绿灯禁行直接放行，车以 8m/s 冲过停止线
+                # 后堵在路口中间。这里用自己的锁存线判断是否越线。
+                if self._lx_gb_line_s is None:
+                    self._lx_gb_line_s = float(signal.s_stop_line)
+            else:
+                # 停止线前丢灯不能把等待放行（日志 190301）：沿用最近一次
+                # 有效信号，在宽限期内继续做出口阻塞判断并刹停。
+                cached = self._lx_gb_sig_cache
+                if (
+                    cached is not None
+                    and self._lx_gb_sig_scene == scene
+                    and 0.0 <= now - self._lx_gb_sig_t <= LX_GB_SIG_HOLD
+                ):
+                    signal = cached
+            line = self._lx_gb_line_s
+            if line is not None and measure_s + half > line:
+                # 车头越过本元素锁存的入口线：绿灯驶入后必须清空路口。
+                self._lx_gb_passed = True
+            if self._lx_gb_passed:
+                return target, False
+            if signal is None:
+                # 丢灯超过宽限期：已见过红灯且尚未越线时，仍按锁存的
+                # 停止线判断出口；出口阻塞就继续等，不能因为灯消失就
+                # 自动放行（正是“闯绿灯堵路口”的入口）。
+                cached = self._lx_gb_sig_cache
+                if (
+                    line is not None
+                    and cached is not None
+                    and self._lx_gb_sig_scene == scene
+                    and self._lx_gb_seen_red
+                ):
+                    s_stop = line - cfg.STOP_LINE_MARGIN - half
+                    d_stop = s_stop - measure_s
+                    self._lx_gb_d_stop = d_stop
+                    blocked = self._lx_exit_blocked(
+                        msg, measure_path, line + 1.0
+                    )
+                    self._lx_gb_blocked = blocked
+                    cached_state = getattr(cached.state, "name", "")
+                    if cached_state in ("RED", "YELLOW") or blocked:
+                        self._lx_gb_cleared = False
+                        return self._lx_gb_stop_approach(
+                            speed, target, d_stop
+                        )
+                return target, False
+            state = getattr(signal.state, "name", "")
+            if line is None:
+                line = float(signal.s_stop_line)
+                self._lx_gb_line_s = line
+
+            # 停车点：车头停在停止线前 STOP_LINE_MARGIN(1.5m)，落在规则
+            # 0~3m 内；不再用 ZEBRA_STOP_GAP(3.0m) 贴到边界外。
+            s_stop = line - cfg.STOP_LINE_MARGIN - half
+            d_stop = s_stop - measure_s
+            self._lx_gb_d_stop = d_stop
+
+            if state in ("RED", "YELLOW"):
+                # 红灯/黄灯：记录已见过红灯，并在停止线前等待。
+                self._lx_gb_seen_red = True
+                self._lx_gb_blocked = False
+                self._lx_gb_cleared = False
+                return self._lx_gb_stop_approach(speed, target, d_stop)
+
+            # 绿灯：第一个绿灯不通行，等第二个绿灯，避免驶入堵塞路口。
+            blocked = self._lx_exit_blocked(
+                msg, measure_path, line + 1.0
+            )
+            self._lx_gb_blocked = blocked
+            if not self._lx_gb_seen_red:
+                if not self._lx_gb_warned:
+                    self._lx_gb_warned = True
+                    logger.info("[绿灯禁行] 第一个绿灯不通行，等第二个绿灯")
+                self._lx_gb_cleared = False
+                return self._lx_gb_stop_approach(speed, target, d_stop)
+
+            # 第二个绿灯：出口仍阻塞继续等，畅通则通过。
+            if blocked:
+                if not self._lx_gb_warned:
+                    self._lx_gb_warned = True
+                    logger.info(
+                        "[绿灯禁行] 出口 %.0fm 内仍阻塞，继续等待",
+                        LX_GB_EXIT_HORIZON,
+                    )
+                self._lx_gb_cleared = False
+                return self._lx_gb_stop_approach(speed, target, d_stop)
+            self._lx_gb_warned = False
+            self._lx_gb_cleared = True
+            return target, False
+
+        def _lx_gb_stop_approach(self, speed, target, d_stop):
+            """停止线前等待：低速分级接近 + 末段硬制动，车头不越斑马线。
+
+            执行器滞后明显（日志 192206：目标 5.3m/s 时 0.9s 内车速从
+            2.6 冲到 8.5，目标 0 后又冲过停止线），按运动学曲线接近
+            来不及。等待阶段不赶时间，按距离把目标速度压得很低：
+            - 30m 内 ≤2.0m/s，12m 内 ≤1.2m/s；
+            - 距停车点 1m 内目标 0，并由纵向控制直接踩死刹车。
+            停车点仍是车头距停止线 STOP_LINE_MARGIN(1.5m)，保证红灯
+            时仍落在 0~3m 判定范围内。
+            """
+            self._lx_gb_hard_stop = d_stop <= LX_GB_WAIT_STOP_GAP
+            if d_stop <= LX_GB_WAIT_STOP_GAP:
+                return 0.0, True
+            if d_stop <= LX_GB_WAIT_NEAR:
+                allow = LX_GB_WAIT_NEAR_SPEED
+            elif d_stop <= LX_GB_WAIT_FAR:
+                allow = LX_GB_WAIT_FAR_SPEED
+            else:
+                allow = LX_GB_SPEED_CAP
+            # 已经明显超速时先刹到目标以下，避免电门迟滞继续往上冲。
+            if speed > allow + 0.8:
+                return 0.0, True
+            return min(float(target), allow), True
+
+        def _second_stop_constraint(
+            self, msg, measure_path, measure_s, speed, target
+        ):
+            """绿灯禁行元素禁用两段式斑马线→停止线停车。
+
+            该元素由 _lx_gb_signal_constraint 直接停在停止线前（0~3m），
+            再叠加基础控制器的两段停车会在斑马线处多停一次、并与出口
+            阻塞判断打架，导致停点漂到 3m 边界外或迟迟不放行。
+            """
+            if (
+                self.lianxu_scenario_idx == 5
+                and self.kind == single.SceneKind.INTERSECTION
+                and "禁行" in str(self.scene_name)
+            ):
+                return target, False
+            return super()._second_stop_constraint(
+                msg, measure_path, measure_s, speed, target
+            )
+
+        def _lx_exit_blocked(self, msg, path, s_from):
+            """停止线后 LX_GB_EXIT_HORIZON 内、本车道走廊是否有静止障碍。"""
+            ego_id = int(getattr(msg.main_vehicle, "id", -1))
+            non_blocking = getattr(single, "NON_BLOCKING_TYPES", set())
+            for ob in getattr(msg, "obstacles", []) or []:
+                if getattr(ob, "type", None) in non_blocking:
+                    continue
+                if int(getattr(ob, "id", -1)) == ego_id:
+                    continue
+                vx = float(getattr(ob, "vel_x", 0.0) or 0.0)
+                vy = float(getattr(ob, "vel_y", 0.0) or 0.0)
+                if math.hypot(vx, vy) >= LX_GB_EXIT_SPEED:
+                    continue
+                s, d, _ = path.project(
+                    float(ob.pos_x), float(ob.pos_y)
+                )
+                ds = s - s_from
+                if 0.0 <= ds <= LX_GB_EXIT_HORIZON and abs(d) <= LX_GB_EXIT_LATERAL:
+                    return True
+            return False
 
         def _intersection_yield(self, msg, path, measure_s, ego_s, target):
             """路口让行修正：只对真正横向来车让行，同向相邻车道不算。"""
@@ -992,10 +1299,23 @@ def make_controller_class(single: ModuleType) -> type:
             # （距灯 116m）和 x=1666（距灯 61m）各停死一次，元素 5~8
             # 全部没跑到。远处红灯交给 _signal_constraint 按刹车距离接近。
             signal = self._last_signal
-            if signal is not None and getattr(signal.state, "name", "") == "RED":
+            gb_passed = (
+                self.lianxu_scenario_idx == 5
+                and "禁行" in str(self.scene_name)
+                and getattr(self, "_lx_gb_passed", False)
+            )
+            if (
+                signal is not None
+                and getattr(signal.state, "name", "") == "RED"
+                and not gb_passed
+            ):
                 d_line = float(getattr(signal, "distance_to_stop", 0.0) or 0.0)
                 stop_gap = self.cfg.STOP_LINE_MARGIN + self._half_length(msg)
-                if d_line <= stop_gap + 0.8:
+                # 只拦“车头还没越线”的情况：d_line 是车中心到停止线，
+                # 车头越线时 d_line < half_length。已经驶入路口后即使
+                # 中途转红也必须继续清空路口，不能停在路口中间或第二条
+                # 斑马线上（日志 193514：d_line=-33.6 仍被拦停）。
+                if self._half_length(msg) - 0.5 < d_line <= stop_gap + 0.8:
                     self._lianxu_yield_since = None
                     return 0.0, True
 
@@ -1127,7 +1447,7 @@ def make_controller_class(single: ModuleType) -> type:
                 cap = float(self.cfg.INTERSECTION_SPEED)
                 if speed > cap + 0.8:
                     vc.throttle = 0.0
-                    vc.brake = max(float(vc.brake), 0.35)
+                    vc.brake = max(float(vc.brake), LX_MAX_FALLBACK_BRAKE)
 
             # 场景2平行泊车：park_path 锁存后 single 会跳过跟车约束，
             # 这里对“同车道、正在移动的前车”做最后一道硬保护。
@@ -1217,6 +1537,237 @@ def make_controller_class(single: ModuleType) -> type:
             vc.steering = steer
             return vc
 
+        def _lx_green_block_lateral(self, msg, vc, *, road_guard: bool = False):
+            """路口连续横向控制（绿灯禁行、十字路口通行共用）。
+
+            旧 _lianxu_straight_mode 在 |d|>1.2m / |herr|>10° 处把前视
+            14->18m、舵角上限 0.35->0.5/0.65/0.8 硬切换，纵向目标
+            8->4->2.5->2->0 同步跳变，形成阈值极限环（日志 102149）。
+            这里使用单一连续律：自适应前视 + 横摆角速度阻尼 +
+            横摆率/侧向加速度物理限幅 + 时间型舵角速率限制。
+            recover 只用于日志/限速，不再把目标速度永久置 0。
+
+            road_guard=True 供十字路口通行复用：该元素静态路线是长直线，
+            额外做 offset/route_end/curve 守卫，弯道仍交回基础控制器。
+            """
+            self._lx_mode = "base"
+            self._lx_guard = "off"
+            self._lx_d = 0.0
+            self._lx_herr = 0.0
+            self._lx_lateral_active = False
+            if getattr(self, "_static_avoid_scale", 0.0) > 0.05:
+                self._lx_guard = "avoid"
+                return vc
+            if getattr(self, "_overtake_active", False) or getattr(
+                self, "_overtake_waiting", False
+            ):
+                self._lx_guard = "overtake"
+                return vc
+            route = self._static_path
+            if route is None or route.is_empty:
+                self._lx_guard = "no_route"
+                return vc
+            # 本车道 25m 内有静止障碍时仍交回基础控制器避障。
+            blockers = [
+                item
+                for item in single.find_static_blockers(msg, self.cfg)
+                if abs(item[2]) <= LX_BLOCKER_SIDE
+                and item[1] <= LX_BLOCKER_AHEAD
+            ]
+            if blockers:
+                self._lx_guard = "blocker"
+                return vc
+
+            x = float(msg.pose_gnss.pos_x)
+            y = float(msg.pose_gnss.pos_y)
+            yaw = single.ego_yaw(msg)
+            speed = abs(float(getattr(msg.main_vehicle, "speed", 0.0) or 0.0))
+            status = getattr(msg, "scene_status", None)
+            now = float(getattr(status, "used_time", 0.0) or 0.0)
+            scene = str(self.scene_name)
+
+            # 元素切换/重开：用基础控制器首帧舵角平滑接续。
+            if (
+                self._lx_gb_scene != scene
+                or self._lx_gb_last_t is None
+                or now + 0.5 < self._lx_gb_last_t
+            ):
+                self._lx_gb_scene = scene
+                self._lx_steer = float(getattr(vc, "steering", 0.0) or 0.0)
+                self._lx_gb_last_yaw = yaw
+                self._lx_gb_last_t = now
+                self._lx_gb_yaw_rate = 0.0
+                self._lx_gb_recover = False
+                self._lx_gb_exit_hold = 0.0
+                self._lx_gb_cap_slew = None
+                self._lx_gb_warned = False
+                self._lx_gb_cleared = False
+                self._lx_gb_d_stop = 0.0
+                self._lx_gb_blocked = False
+                self._lx_gb_seen_red = False
+                self._lx_gb_sig_cache = None
+                self._lx_gb_sig_scene = ""
+                self._lx_gb_sig_t = -1.0
+                self._lx_gb_line_s = None
+                self._lx_gb_passed = False
+                self._lx_gb_hard_stop = False
+
+            s, d, idx = route.project(
+                x, y, hint=getattr(self, "_route_hint", None)
+            )
+            self._route_hint = idx
+            h0 = route.smooth_heading(s, half=1.5)
+            herr = single.wrap_angle(h0 - yaw)
+            self._lx_d = d
+            self._lx_herr = herr
+
+            # 横摆角速度（低通），只用于阻尼；采样不可信时保持旧值。
+            dt = now - self._lx_gb_last_t
+            dt_ok = 1.0 / 120.0 <= dt <= 0.25
+            if dt_ok and self._lx_gb_last_yaw is not None:
+                raw = single.wrap_angle(yaw - self._lx_gb_last_yaw) / dt
+                raw = max(-1.0, min(1.0, raw))
+                self._lx_gb_yaw_rate += 0.30 * (raw - self._lx_gb_yaw_rate)
+            self._lx_gb_last_yaw = yaw
+            self._lx_gb_last_t = now
+
+            if road_guard:
+                # 十字路口通行：静态路线基本为直线时才接管横向。
+                # 离路线过远、接近路线终点、前方 25m 内有弯，
+                # 一律交回基础控制器（弯道不会被这条直线律接管）。
+                if abs(d) > 20.0:
+                    self._lx_d = abs(d)
+                    # 让纵向继续按 |d| 台阶限速（v2 未接管时 lat 会取
+                    # _lx_d 的前提是 mode 属于 straight/recover/creep）。
+                    self._lx_mode = "recover"
+                    self._lx_guard = "offset"
+                    return vc
+                if route.length - s < 20.0:
+                    self._lx_guard = "route_end"
+                    return vc
+                dev = 0.0
+                for k in (1, 2, 3, 4):
+                    hk = route.heading_at(
+                        min(route.length, s + 25.0 * k / 4.0)
+                    )
+                    dev = max(dev, abs(single.wrap_angle(hk - h0)))
+                if dev > math.radians(10.0):
+                    self._lx_guard = "curve"
+                    return vc
+
+            # recover 迟滞：仅影响前视/限速/日志，不触发停车。
+            ad = abs(d)
+            ah = abs(herr)
+            step_dt = dt if dt_ok else 1.0 / 30.0
+            if not self._lx_gb_recover:
+                if ad > LX_GB_RECOVER_D or ah > LX_GB_RECOVER_HERR:
+                    self._lx_gb_recover = True
+                    self._lx_gb_exit_hold = 0.0
+            else:
+                if ad < LX_GB_EXIT_D and ah < LX_GB_EXIT_HERR:
+                    self._lx_gb_exit_hold += step_dt
+                    if self._lx_gb_exit_hold >= LX_GB_EXIT_HOLD:
+                        self._lx_gb_recover = False
+                        self._lx_gb_exit_hold = 0.0
+                else:
+                    self._lx_gb_exit_hold = 0.0
+
+            # 自适应前视：速度越快看得越远，recover 稍微放宽。
+            if self._lx_gb_recover:
+                ld = max(
+                    LX_GB_LOOK_RECOVER_MIN,
+                    min(
+                        LX_GB_LOOK_RECOVER_MAX,
+                        LX_GB_LOOK_RECOVER_MIN + LX_GB_LOOK_GAIN * speed,
+                    ),
+                )
+            else:
+                ld = max(
+                    LX_GB_LOOK_MIN,
+                    min(
+                        LX_GB_LOOK_MAX,
+                        LX_GB_LOOK_MIN + LX_GB_LOOK_GAIN * speed,
+                    ),
+                )
+            tx, ty = route.point_at(min(route.length, s + ld))
+            beta = math.atan2(ty - y, tx - x)
+            err = single.wrap_angle(beta - yaw)
+
+            # 连续横向律：航向 P + 横向修剪 + 横摆阻尼。
+            k_yaw = max(
+                0.12,
+                min(0.60, LX_GB_K_YAW * math.sqrt(4.05 / max(speed, 1.0))),
+            )
+            steer_des = (
+                -LX_GB_K_PSI * err
+                + LX_GB_K_D * d
+                + k_yaw * self._lx_gb_yaw_rate
+            )
+            # 物理限幅：横摆率 <=LX_GB_YAW_RATE_MAX，侧向加速度
+            # <=LX_GB_LAT_ACCEL_MAX；steer=1 约等于 R=4.05m 满舵。
+            vv = max(speed, 0.5)
+            cap_yaw = LX_GB_YAW_RATE_MAX * 4.05 / vv
+            cap_lat = LX_GB_LAT_ACCEL_MAX * 4.05 / (vv * vv)
+            cap = max(
+                LX_GB_STEER_CAP_MIN,
+                min(LX_GB_STEER_CAP_MAX, cap_yaw, cap_lat),
+            )
+            steer_des = max(-cap, min(cap, steer_des))
+            rate = (
+                LX_GB_STEER_RATE_RECOVER_PS
+                if self._lx_gb_recover
+                else LX_GB_STEER_RATE_PS
+            )
+            max_delta = rate * step_dt
+            last_steer = float(getattr(self, "_lx_steer", 0.0) or 0.0)
+            steer = max(
+                last_steer - max_delta,
+                min(last_steer + max_delta, steer_des),
+            )
+            self._lx_steer = steer
+            vc.steering = steer
+
+            # 连续限速：误差越大越慢；基础目标 >0.2 时保留 1m/s 蠕行，
+            # 让横向回正始终有运动可用。红灯/停止线/堵塞的 0 目标不覆盖。
+            target = float(getattr(self, "_last_target", 0.0) or 0.0)
+            # 越过停止线后要尽快清空路口（含第二条斑马线），恢复到路口
+            # 正常速度；等待/接近阶段仍限 5m/s，避免横向振荡。
+            pass_cap = (
+                getattr(self.cfg, "INTERSECTION_SPEED", LX_GB_SPEED_CAP)
+                if getattr(self, "_lx_gb_passed", False)
+                else LX_GB_SPEED_CAP
+            )
+            base_cap = min(target, pass_cap)
+            cap_d = base_cap - LX_GB_CAP_D_GAIN * max(ad - 0.3, 0.0)
+            cap_h = base_cap - LX_GB_CAP_H_GAIN * math.degrees(ah)
+            cap_spd = max(LX_GB_CAP_MIN, min(base_cap, cap_d, cap_h))
+            if target > 0.2:
+                cap_spd = max(cap_spd, min(LX_GB_CREEP, target))
+            else:
+                cap_spd = 0.0
+            cap_spd = min(cap_spd, target)
+            prev_cap = self._lx_gb_cap_slew
+            if prev_cap is None:
+                self._lx_gb_cap_slew = cap_spd
+            else:
+                self._lx_gb_cap_slew = max(
+                    prev_cap - LX_GB_CAP_SLEW_DOWN * step_dt,
+                    min(
+                        prev_cap + LX_GB_CAP_SLEW_UP * step_dt,
+                        cap_spd,
+                    ),
+                )
+
+            if cap_spd <= 1.05 and target > 0.2:
+                self._lx_mode = "creep"
+            elif self._lx_gb_recover:
+                self._lx_mode = "recover"
+            else:
+                self._lx_mode = "straight"
+            self._lx_guard = "ok"
+            self._lx_lateral_active = True
+            return vc
+
         def _lianxu_straight_mode(self, msg, vc):
             """场景5路口前的长直线：改用静态路线做直线保持，避免跟着
             19m 局部轨迹在环弯出口/路口前左右满舵甩出去。
@@ -1231,6 +1782,25 @@ def make_controller_class(single: ModuleType) -> type:
             self._lx_guard = "off"
             self._lx_d = 0.0
             self._lx_herr = 0.0
+            self._lx_lateral_active = False
+            # 绿灯禁行/十字路口通行使用独立的连续横向控制
+            # （见 _lx_green_block_lateral）；丁字路口等弯道元素保持原逻辑。
+            # 日志 104235：十字路口通行仍走旧律，0.35 舵在 5m/s 就有 20~30°/s
+            # 横摆，mode 每 2.6s 翻转一次，最后冲出路面 9.7m、200s 超时重开。
+            scene_name = str(self.scene_name)
+            use_green_block = "禁行" in scene_name
+            use_straight_guard = "十字路口" in scene_name
+            if (
+                LX_GB_LATERAL_V2
+                and self.lianxu_scenario_idx == 5
+                and self.kind == single.SceneKind.INTERSECTION
+                and (use_green_block or use_straight_guard)
+            ):
+                return self._lx_green_block_lateral(
+                    msg,
+                    vc,
+                    road_guard=use_straight_guard and not use_green_block,
+                )
             if self.lianxu_scenario_idx != 5:
                 return vc
             if self.kind != single.SceneKind.INTERSECTION:
@@ -1315,15 +1885,25 @@ def make_controller_class(single: ModuleType) -> type:
                 if self._lx_recover_since is None:
                     self._lx_recover_since = now
                     self._lx_recover_d0 = abs(d)
+                    self._lx_recover_h0 = abs(herr)
                 elif (
-                    now - self._lx_recover_since > LX_RECOVER_TIMEOUT
-                    and abs(d) > self._lx_recover_d0 - LX_RECOVER_PROGRESS
+                    abs(d) <= self._lx_recover_d0 - LX_RECOVER_PROGRESS
+                    or abs(herr)
+                    <= self._lx_recover_h0 - LX_RECOVER_HERR_PROGRESS
                 ):
+                    # 任一方向有实质进展就重新计时，避免 d 回摆但航向
+                    # 正在收敛时误判“无进展”把速度压到蠕行。
+                    self._lx_recover_since = now
+                    self._lx_recover_d0 = abs(d)
+                    self._lx_recover_h0 = abs(herr)
+                elif now - self._lx_recover_since > LX_RECOVER_TIMEOUT:
                     if not self._lx_recover_abort:
                         logger.warning(
-                            "[LX] 横向恢复 %.0fs 无进展（d=%.1f），停车兜底",
+                            "[LX] 横向恢复 %.0fs 无进展（d=%.1f, herr=%+.1f°），"
+                            "停车兜底",
                             LX_RECOVER_TIMEOUT,
                             d,
+                            math.degrees(herr),
                         )
                     self._lx_recover_abort = True
             else:
@@ -1331,6 +1911,7 @@ def make_controller_class(single: ModuleType) -> type:
                 cap = LX_STEER_CAP
                 rate = LX_STEER_RATE
                 self._lx_recover_since = None
+                self._lx_recover_h0 = 0.0
                 self._lx_recover_abort = False
 
             tx, ty = route.point_at(look)
@@ -1372,23 +1953,51 @@ def make_controller_class(single: ModuleType) -> type:
             ):
                 self._lx_long.reset()
                 self._lx_long_scene = scene
-                self._lx_steer = 0.0
+                # 不要清 _lx_steer：绿灯禁行在 _lx_green_block_lateral 里
+                # 已用基础控制器首帧舵角做了 bumpless 初始化。
                 self._lx_herr = 0.0
                 self._lx_recover_since = None
+                self._lx_recover_d0 = 0.0
+                self._lx_recover_h0 = 0.0
                 self._lx_recover_abort = False
             self._lx_long_t = now
             speed = abs(float(getattr(msg.main_vehicle, "speed", 0.0) or 0.0))
-            active = self._lx_mode in ("straight", "recover")
-            lat = self._lx_d if active else 0.0
-            herr = self._lx_herr if active else 0.0
-            adj_target = (
-                0.0
-                if (self._lx_mode == "recover" and self._lx_recover_abort)
-                else float(target)
-            )
+            active = self._lx_mode in ("straight", "recover", "creep")
+            if self._lx_lateral_active:
+                # 限速已由 _lx_green_block_lateral 连续算好，不再让
+                # LianxuStraightLongitudinal 按 1.2m/2.5m/10°/20° 台阶限速。
+                lat = 0.0
+                herr = 0.0
+            else:
+                lat = self._lx_d if active else 0.0
+                herr = self._lx_herr if active else 0.0
+            if self._lx_lateral_active and self._lx_gb_cap_slew is not None:
+                adj_target = float(target)
+                if target > 0.2:
+                    # 保留 1m/s 蠕行，保证停车后仍能打舵回正。
+                    adj_target = min(
+                        adj_target,
+                        max(
+                            self._lx_gb_cap_slew,
+                            min(LX_GB_CREEP, target),
+                        ),
+                    )
+                else:
+                    adj_target = min(adj_target, self._lx_gb_cap_slew)
+            else:
+                adj_target = float(target)
+                if self._lx_mode == "recover" and self._lx_recover_abort:
+                    # 旧路径也不再永久置 0：停车后打舵不产生横摆，会自锁。
+                    adj_target = min(adj_target, LX_ABORT_CREEP)
             throttle, brake = self._lx_long.command(
                 speed, adj_target, now, lat, herr
             )
+            if getattr(self, "_lx_gb_hard_stop", False):
+                # 绿灯禁行等待的最后一小段直接踩死刹车：执行器滞后会让
+                # 目标速度控制在停车点前多滑 1~2m，靠 PD 刹不住。
+                throttle, brake = 0.0, 1.0
+                self._lx_long._thr = 0.0
+                self._lx_long._brk = 1.0
             vc.throttle = throttle
             vc.brake = brake
             self._lx_long_active = True
@@ -1424,7 +2033,8 @@ def make_controller_class(single: ModuleType) -> type:
             logger.info(
                 "[LX] el=%s mode=%s guard=%s v=%.2f tgt=%.2f eff=%s "
                 "d=%.2f herr=%+.1f thr=%.2f brk=%.2f str=%.2f a~=%.1f "
-                "ameas=%+.1f abort=%d sig=%s dstop=%s",
+                "ameas=%+.1f abort=%d sig=%s dstop=%s cap=%s lat=%d "
+                "gbd=%.1f gbb=%d gbc=%d gbl=%s gbp=%d gbh=%d",
                 self.scene_name,
                 self._lx_mode,
                 self._lx_guard,
@@ -1442,6 +2052,22 @@ def make_controller_class(single: ModuleType) -> type:
                 int(getattr(self, "_lx_recover_abort", False)),
                 sig_text,
                 dstop_text,
+                (
+                    "%.2f" % self._lx_gb_cap_slew
+                    if self._lx_gb_cap_slew is not None
+                    else "-"
+                ),
+                int(getattr(self, "_lx_lateral_active", False)),
+                float(getattr(self, "_lx_gb_d_stop", 0.0) or 0.0),
+                int(getattr(self, "_lx_gb_blocked", False)),
+                int(getattr(self, "_lx_gb_cleared", False)),
+                (
+                    "%.1f" % self._lx_gb_line_s
+                    if self._lx_gb_line_s is not None
+                    else "-"
+                ),
+                int(getattr(self, "_lx_gb_passed", False)),
+                int(getattr(self, "_lx_gb_hard_stop", False)),
             )
 
         def _parallel_path(self, msg, goal_point, *args, **kwargs):
