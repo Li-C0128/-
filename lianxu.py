@@ -47,6 +47,11 @@ from typing import Any, Callable, Mapping
 
 from metacar import SceneAPI, VehicleControl
 
+try:
+    from vehicle_data_recorder import VehicleDataRecorder
+except Exception:  # noqa: BLE001  # 记录器缺失时不阻塞驾驶，仅禁用 --record
+    VehicleDataRecorder = None  # type: ignore[assignment]
+
 # ============================ 常量 ============================
 SINGLE_DEFAULT = "single_car_controller(2)(1).py"
 SINGLE_MODULE_NAME = "_aic_single_controller"
@@ -74,14 +79,38 @@ _OV_INTERSECTION_SC3 = {"INTERSECTION_SPEED": 9.0}
 # single 的蠕行速度 4.0 会让车头继续探进路口，改为 0 直接停住等对手车驶离。
 _OV_GREEN_BLOCK = {"GREEN_BLOCK_CREEP_SPEED": 0.0}
 # 场景5上下坡驻车：规则要求“与前车距离5m，前车停车5s”，按中心距 5m。
-_OV_FOLLOW_SC5 = {"FOLLOW_GAP": 5.0, "SAFETY_GAP": 4.7}
+# 日志 20261209_132902：元素共 28.2s，前 ~220m 的长直道一直按场景统一
+# 的 14.5m/s 跑（约 52km/h），白白浪费限速余量。该元素限时 200s、只有
+# 前段能赶时间，巡航提高以赶时间。
+# 日志 20261210_111409：巡航目标 15.8m/s 时实际速度在 15.65~16.71 之间
+# 抖动，峰值 16.71m/s≈60.2km/h，触发 [限速预警] 超 60km/h（超速扣 10 分）。
+# 峰值比目标高约 0.9m/s，因此把目标降到 15.0m/s（约 54km/h），峰值
+# 约 15.9m/s≈57km/h，留出约 0.7m/s 余量。
+_OV_FOLLOW_SC5 = {
+    "FOLLOW_GAP": 5.0,
+    "SAFETY_GAP": 4.7,
+    "CRUISE_SPEED": 15.0,
+}
 _OV_OVERTAKE = {"OVERTAKE_SPEED": 8.0}
-# 复杂路况超车：进场先降速，给刚出现的静止障碍车留反应距离。
+# 复杂路况超车：从左侧高速车道超越右车道车流。
 _OV_OVERTAKE_COMPLEX = {
-    # 复杂超车元素包含较长直道：直道允许加速跑完，只有真正的超车动作降到 6m/s。
+    # 复杂超车元素包含较长直道：直道允许加速跑完，只有真正的超车动作降速。
     "CRUISE_SPEED": 14.5,
-    "OVERTAKE_SPEED": 6.0,
-    "OVERTAKE_RAMP": 8.0,
+    # 日志 20261210_111409：障碍车进 30m 才触发，车仍在 12~15m/s，用 8m
+    # 过渡段横移 3.3m 需要满舵，车左右摆到 x=3003（越过 x=3000 双黄线），
+    # 最后停在障碍车后 4.5m 没超过去。改为提前到 38m 触发（super 的
+    # nearby 保持范围是前方 40m，留 2m 余量）、过渡段拉到 40m，横移更平缓。
+    # 障碍车是同一车道里 8m/s 行驶的车流（原始记录 drive_s5_20261209_184058：
+    # 前车 x=2995/2991/2987.5，vel≈8m/s），超车限速必须高于 8m/s。
+    # 日志 20261210_161331：12m/s、28m 过渡段时纯追踪进入横向极限环，
+    # 方向盘 ±1 来回打、x 冲到 3016 并打转。降速到 9.5m/s、过渡段 40m，
+    # 并把前视距离从 5~6m 加到 10~14m（LOOKAHEAD），横向增益显著降低。
+    "OVERTAKE_TRIGGER": 38.0,
+    "OVERTAKE_SPEED": 9.5,
+    "OVERTAKE_RAMP": 40.0,
+    "LOOKAHEAD_MIN": 3.0,
+    "LOOKAHEAD_GAIN": 0.8,
+    "LOOKAHEAD_MAX": 15.0,
 }
 # 场景2左侧超车：横向偏移略收、过渡段拉长，车头在双黄线前摆正，
 # 避免转弯过程中前角扫过双黄线。其他场景仍用原超车参数。
@@ -108,6 +137,10 @@ _OV_PARK_REVERSE = {
 # 不影响倒车圆弧。改为调整倒车起点提前量（上面 1.5 -> 1.05），
 # 这里保留为 0，后续如需微调可再打开。
 SC1_PARK_LATERAL_BIAS = 0.0
+# 场景5车位左右不等宽（左车 2461、右车 2467.4、车位中心 2464.5），
+# 目标向车位右侧（西）平移 0.3m 才能让倒车圆弧同时避开右车；再大
+# 会离场景终点 (2464.4) 超过 0.35m 的到点判定阈值。
+SC5_PARK_LATERAL_BIAS = 0.3
 
 # 车辆变道：用户要求“不闪避、只完成变道”。普通变道本身就会离开
 # 障碍物所在车道，额外横向让开反而容易压双黄线，因此关闭让开量。
@@ -124,6 +157,18 @@ _OV_PARK_REVERSE_SC3 = {
     # 日志实测最终 y=-452.58（车位横向偏 -0.58m，即用户看到的“偏左”）。
     # 提前量 1.9 -> 1.4，让倒车终点沿车位排向右移约 0.5m。
     "PARK_ANGLED_FORWARD_EXTRA": 1.4,
+}
+# 场景5垂直车道泊车（s5 地图，车位中心≈(2464.5,-1004.0)，两侧停车
+# (2461,-1004.6)/(2467.4,-1003.6)）：
+# - PARK_ANGLED_FORWARD_EXTRA=0：原来的 1.4m 会把倒车起点沿车道东移，
+#   圆弧终点与车位轴线差 1.4m，路径最后一段斜着切进车位口，右侧车
+#   (2467.4) 被蹭。置 0 后圆弧正好收在车位轴线上。
+# - LEAD=2.5：倒车圆弧在离车位口 2.5m 处就转正，再沿轴线直倒，避免
+#   车尾角扫到两侧停放车（离线矩形碰撞校核净距 >0.7m）。
+_OV_PARK_REVERSE_SC5 = {
+    **_OV_PARK_REVERSE,
+    "PARK_ANGLED_LEAD": 2.5,
+    "PARK_ANGLED_FORWARD_EXTRA": 0.0,
 }
 # 场景2平行车道泊车：接近车位时也保持与前车的安全间距，避免追尾。
 _OV_PARK_SC2 = {
@@ -259,6 +304,12 @@ LX_GB_WAIT_FAR_SPEED = 2.0
 LX_GB_WAIT_NEAR = 12.0
 LX_GB_WAIT_NEAR_SPEED = 1.2
 LX_GB_WAIT_STOP_GAP = 1.0
+# 上下坡驻车位置保持（日志 194916/200725）：按误差给油，并用有符号
+# 前进速度阻尼。上一版用 |speed|>0.15 收油，车后滑时速度也是“大”，
+# 结果放空刹车直接溜到坡底。这里用 vel_x/vel_y 投影出的 vfwd：
+# 后滑（vfwd<0）时加大油门顶住，前进过快时收油/轻刹。
+LX_HILL_STOP_DEADBAND = 0.03
+LX_HILL_PUSH_MAX = 0.35
 
 
 # ============================ 附件二规格 ============================
@@ -500,7 +551,8 @@ SCENARIO_5 = ScenarioSpec(
              notes="到达同车道终点不视为结束"),
         _el(13, "垂直车道泊车", ("垂直", "垂直泊车"), 200, 200,
              hold_seconds=5.0, line_penalty=20, collision_penalty=True,
-             overrides=_OV_PARK),
+             overrides=_OV_PARK_REVERSE_SC5,
+             notes="倒车入位（车头朝外），到达后保持5s"),
     ),
 )
 
@@ -892,13 +944,41 @@ def make_controller_class(single: ModuleType) -> type:
                 y = float(msg.pose_gnss.pos_y)
                 distance = math.hypot(goal_point[0] - x, goal_point[1] - y)
                 if distance <= float(self.cfg.PARK_LATCH_DIST):
-                    reverse_path = self._angled_park_path(msg, goal_point)
+                    # 用停车排方向代替自车当前航向再算倒车几何。自车从西侧
+                    # 远处进场时航向偏南 17°，车道法向被巨大的 x 距离带反，
+                    # 倒车起点会算到停车排南侧 (2468.9,-1008.5)，前进段正好
+                    # 压过西侧停放车 (2461,-1004.6)（日志 20261210_161331：
+                    # 油门 1.0 卡在 x=2457.8 60s）。换成停车排方向后倒车
+                    # 起点落在北侧通道，前进段从停放车北侧绕过。
+                    # 场景1/3 已调好，保持原样。
+                    row_yaw = None
+                    if self.lianxu_scenario_idx == 5:
+                        if self._lx_park_slot(msg, goal_point) is None:
+                            # 车位还没进感知：先不锁存，否则会锁成车头进入的
+                            # 正向前进路径，之后再也切不回倒车。
+                            return None
+                        row_yaw = self._lx_park_row_yaw(msg, goal_point)
+                    if row_yaw is not None:
+                        # 用只读代理传入“停车排方向”，不改动真实 msg。
+                        proxy = SimpleNamespace(
+                            pose_gnss=SimpleNamespace(
+                                pos_x=x, pos_y=y,
+                                ori_z=-math.degrees(row_yaw),
+                            ),
+                            obstacles=msg.obstacles,
+                        )
+                        reverse_path = self._angled_park_path(proxy, goal_point)
+                    else:
+                        reverse_path = self._angled_park_path(msg, goal_point)
                     if reverse_path is not None:
-                        self._apply_park_lateral_bias(SC1_PARK_LATERAL_BIAS)
+                        bias = (
+                            SC5_PARK_LATERAL_BIAS
+                            if self.lianxu_scenario_idx == 5
+                            else SC1_PARK_LATERAL_BIAS
+                        )
+                        self._apply_park_lateral_bias(bias)
                         bias_text = (
-                            f"，横向补偿 {SC1_PARK_LATERAL_BIAS:+.2f}m"
-                            if SC1_PARK_LATERAL_BIAS
-                            else ""
+                            f"，横向补偿 {bias:+.2f}m" if bias else ""
                         )
                         logger.info(
                             "[泊车] 垂直车位改为倒车入位（车头朝外，"
@@ -910,6 +990,59 @@ def make_controller_class(single: ModuleType) -> type:
                         return reverse_path
                     logger.info("[泊车] 倒车几何暂不满足，先按车头进入兜底")
             return super()._parking_path(msg, goal_point)
+
+        def _lx_park_slot(self, msg, goal_point):
+            """返回离目标点最近（<3m）的 PARKING_SLOT 障碍物，没有则 None。"""
+            if goal_point is None:
+                return None
+            slot = None
+            best = float("inf")
+            slot_type = getattr(single.ObstacleType, "PARKING_SLOT", None)
+            for ob in getattr(msg, "obstacles", []) or []:
+                if slot_type is not None and ob.type != slot_type:
+                    continue
+                d = math.hypot(
+                    float(ob.pos_x) - goal_point[0],
+                    float(ob.pos_y) - goal_point[1],
+                )
+                if d < 3.0 and d < best:
+                    best = d
+                    slot = ob
+            return slot
+
+        def _lx_park_row_yaw(self, msg, goal_point):
+            """停车排方向（rad）：车位两侧停放车辆中心连线。
+
+            从远处进场时自车航向可能偏 15~20°，用它当车道方向会把
+            车道法向判反；停车排方向是固定的，更可靠。样本不足返回 None。
+            """
+            slot = self._lx_park_slot(msg, goal_point)
+            if slot is None:
+                return None
+            cx, cy = float(slot.pos_x), float(slot.pos_y)
+            pts: list[tuple[float, float]] = []
+            for ob in getattr(msg, "obstacles", []) or []:
+                if not single.is_vehicle(ob):
+                    continue
+                if math.hypot(float(ob.vel_x), float(ob.vel_y)) > 0.5:
+                    continue
+                rx, ry = float(ob.pos_x) - cx, float(ob.pos_y) - cy
+                if math.hypot(rx, ry) <= 9.0:
+                    pts.append((rx, ry))
+            if len(pts) < 2:
+                return None
+            n = float(len(pts))
+            mx = sum(p[0] for p in pts) / n
+            my = sum(p[1] for p in pts) / n
+            sxx = sum((p[0] - mx) ** 2 for p in pts)
+            syy = sum((p[1] - my) ** 2 for p in pts)
+            sxy = sum((p[0] - mx) * (p[1] - my) for p in pts)
+            ang = 0.5 * math.atan2(2.0 * sxy, sxx - syy)
+            vx, vy = math.cos(ang), math.sin(ang)
+            fwd = single.ego_yaw(msg)
+            if vx * math.cos(fwd) + vy * math.sin(fwd) < 0.0:
+                vx, vy = -vx, -vy
+            return math.atan2(vy, vx)
 
         def _apply_park_lateral_bias(self, bias: float) -> None:
             """把倒车目标/路径沿车位横向平移，补偿实车停位偏差。"""
@@ -1019,6 +1152,11 @@ def make_controller_class(single: ModuleType) -> type:
             goal_remaining=None, ignore_static=False,
         ):
             """连续场景2车辆跟随：按车身间距 ≥5m 控制中心距下限。"""
+            if (
+                self.lianxu_scenario_idx == 5
+                and "上下坡" in str(self.scene_name)
+            ):
+                self._lianxu_hill_drop_bad_filter()
             result_target, waiting = super()._follow_constraint(
                 msg, path, ego_s, speed, target,
                 goal_remaining, ignore_static,
@@ -1065,6 +1203,29 @@ def make_controller_class(single: ModuleType) -> type:
                 return result_target, waiting
 
             return result_target, waiting
+
+        def _lianxu_hill_drop_bad_filter(self) -> None:
+            """上下坡驻车：丢掉被平台坏样本污染的跟车滤波状态。
+
+            日志 20261209_132902（元素 7/14）：15.5s 帧对手车速度被发成
+            4546m/s，single 的 0.25 低通把 `_lead_speed_f` 拉到 -800 多；
+            17.5s 时跟车目标 v = lead_v + 0.35·gap_err + 0.5·rel_v 变成
+            大负数被 clamp 到 0，车速 1s 内 14.45→7.08，下一帧滤波恢复
+            后又放到 11.26 重新加速，停车被拖到 24.6s（元素共 28.2s）。
+            这里在进入跟车约束前检查上一帧的滤波值：超出物理范围就清空，
+            让基础控制器用本帧原始观测重新初始化，目标不再被带成 0。
+            """
+            speed_bad = (
+                self._lead_speed_f is not None
+                and not (-0.5 <= self._lead_speed_f <= 30.0)
+            )
+            gap_bad = (
+                self._gap_f is not None
+                and not (0.0 < self._gap_f <= 200.0)
+            )
+            if speed_bad or gap_bad:
+                self._gap_f = None
+                self._lead_speed_f = None
 
         def _signal_constraint(
             self, msg, path, measure_path, measure_s, ego_s, speed, target
@@ -1241,6 +1402,47 @@ def make_controller_class(single: ModuleType) -> type:
                 return 0.0, True
             return min(float(target), allow), True
 
+        def _hill_hold(self, msg):
+            """上下坡驻车位置保持：按误差给油 + 有符号前进速度阻尼。
+
+            基础实现后退 >2cm 就给固定油门，坡上会一冲一停；上一版用
+            |速度|>0.15 收油，车后滑时速度也是“大”，反而放空刹车溜到
+            坡底（日志 200725：x 从 2387 退到 2215）。这里用
+            vel_x/vel_y 投影出的有符号前进速度 vfwd：
+            - 后滑（vfwd<0）时加大油门，顶住下滑；
+            - 前进过快时收油/轻刹，避免冲过停车点；
+            - 到点 3cm 内只用刹车。
+            """
+            if (
+                self.lianxu_scenario_idx != 5
+                or "上下坡" not in str(self.scene_name)
+                or self._hold_point is None
+            ):
+                return super()._hill_hold(msg)
+            x = float(msg.pose_gnss.pos_x)
+            y = float(msg.pose_gnss.pos_y)
+            yaw = single.ego_yaw(msg)
+            hx, hy = self._hold_point
+            dx, dy = hx - x, hy - y
+            along = dx * math.cos(yaw) + dy * math.sin(yaw)
+            dist = math.hypot(dx, dy)
+            error = dist if along >= 0.0 else -dist
+            vfwd = (
+                float(getattr(msg.pose_gnss, "vel_x", 0.0) or 0.0)
+                * math.cos(yaw)
+                + float(getattr(msg.pose_gnss, "vel_y", 0.0) or 0.0)
+                * math.sin(yaw)
+            )
+            if error <= LX_HILL_STOP_DEADBAND:
+                return 0.0, 1.0
+            throttle = 0.10 + 1.2 * error - 1.5 * vfwd
+            if throttle > 0.0:
+                return min(LX_HILL_PUSH_MAX, throttle), 0.0
+            # 已经往前冲过头：轻刹，避免在停车点两侧来回摆。
+            if vfwd > 0.1:
+                return 0.0, min(0.6, 0.2 + 0.4 * vfwd)
+            return 0.0, 0.0
+
         def _second_stop_constraint(
             self, msg, measure_path, measure_s, speed, target
         ):
@@ -1386,49 +1588,236 @@ def make_controller_class(single: ModuleType) -> type:
                 return min(target, 4.0), False
             return result, waiting
 
-        def _overtake_path(self, msg, path, ego_s, x, y, sim_now):
-            """复杂路况超车：不用整条约 4.7km 的静态路线做偏移。
+        def _lx_ov_route_scan(self, msg, x, y):
+            """扫描超车目标车道（左侧高速车道）与原车道的前方车辆。
 
-            日志里该元素一开始路径长度变成 4719m，车辆满舵乱摆。
-            这里改为：车没摆正前不触发超车；触发后只在约 19m 的局部轨迹上
-            做横向偏移。
+            返回 (blocked, flow_speed, lane_clear)：
+                blocked    -- 目标车道前方 45m 内有低速/静止车（如终点前的
+                              停驶车，日志 20261210_155221 在 y≈-910）
+                flow_speed -- 原车道最近前车速度（无则 None），回正时按它减速
+                lane_clear -- 原车道自车附近（±7m）没有并排车辆
+            """
+            blocked = False
+            flow = None
+            lane_clear = True
+            route = self._static_path
+            if route is None or route.is_empty:
+                return blocked, flow, lane_clear
+            rs, _rd, ridx = route.project(
+                x, y, hint=getattr(self, "_route_hint", None)
+            )
+            self._route_hint = ridx
+            best_ds = None
+            for ob in msg.obstacles:
+                if not single.is_vehicle(ob):
+                    continue
+                os_, od_, _ = route.project(
+                    float(ob.pos_x), float(ob.pos_y), hint=ridx
+                )
+                ds = os_ - rs
+                spd = math.hypot(float(ob.vel_x), float(ob.vel_y))
+                if abs(ds) < 7.0 and abs(od_) < 1.8:
+                    lane_clear = False
+                if 0.0 < ds < 45.0 and abs(od_) < 1.8:
+                    if best_ds is None or ds < best_ds:
+                        best_ds = ds
+                        flow = spd
+                if (
+                    0.0 < ds < 45.0
+                    and abs(od_ - self.cfg.OVERTAKE_OFFSET) < 1.8
+                    and spd < 1.0
+                ):
+                    blocked = True
+            return blocked, flow, lane_clear
+
+        def _lx_ov_should_return(self, blocked, lane_clear):
+            """终点前或超车道被堵时，提前平顺回到原车道。
+
+            原车道（x≈2994.8）才是终点所在车道；日志 20261210_155221
+            在 y≈-883 处，左车道前方 26m 出现停驶车，而偏移路径到
+            rs+130 会自动回正，正好并到原车道前车尾部 4.4m，追尾后
+            甩头。这里提前（终点 78m 内 / 左车道 45m 内有停驶车）开始
+            回正，并降到原车道车流速度。
+            """
+            gd = self._goal_dist
+            if blocked:
+                return True
+            return gd is not None and gd < 78.0 and lane_clear
+
+        def _overtake_path(self, msg, path, ego_s, x, y, sim_now):
+            """复杂路况超车：世界锁定的横向偏移 + 车头附近局部窗口。
+
+            不能用每帧重生成的 19m 局部轨迹做偏移（目标随车头前移，车会
+            一路往左漂）；也不能把整条 4.7km 静态路线直接交给纯追踪。
+            这里车没摆正前不触发超车，触发后沿用 super 的静态路线偏移段，
+            只裁出车头附近约 90m 的窗口参与跟踪。终点前/超车道被堵时
+            主动平顺回正，避免偏移路径自动回正时扎进前车尾部。
             """
             if "复杂" not in str(self.scene_name):
                 return super()._overtake_path(
                     msg, path, ego_s, x, y, sim_now
                 )
 
+            blocked, flow, lane_clear = self._lx_ov_route_scan(msg, x, y)
+            should_return = self._lx_ov_should_return(blocked, lane_clear)
+
+            rd = 0.0
+            heading_err = 0.0
             if not self._overtake_active:
+                if should_return:
+                    # 终点前/超车道被堵：不再发起超车，留在原车道。
+                    self._lx_ov_hint = None
+                    self._lx_ov_returning = False
+                    self._lx_ov_ret_scale = 1.0
+                    return path, ego_s, 0.0, False
                 route = self._static_path
                 if route is not None and not route.is_empty:
-                    rs, rd, _idx = route.project(x, y)
+                    rs, rd, _idx = route.project(
+                        x, y, hint=getattr(self, "_route_hint", None)
+                    )
+                    self._route_hint = _idx
                     route_heading = route.heading_at(rs)
                     heading_err = abs(
                         single.wrap_angle(single.ego_yaw(msg) - route_heading)
                     )
-                    if abs(rd) > 1.0 or heading_err > math.radians(20.0):
-                        # 还在路口出口转弯/偏离车道，先按轨迹走正。
+                    # 静止车阵里车会被静态障碍顶偏 2~3m，1.0/20° 太严导致
+                    # 永远摆不正、卡死 200s（日志 165552）。放宽到 3.0/35°。
+                    if abs(rd) > 3.0 or heading_err > math.radians(35.0):
+                        self._lx_ov_diag(msg, ego_s, "pre", rd, heading_err, path)
                         return path, ego_s, 0.0, False
 
-            result = super()._overtake_path(msg, path, ego_s, x, y, sim_now)
+            # 注意 super 返回的是四元组 (path, s, d, overtaking)，
+            # 不是 Path 对象；日志 20261210_132307 就是把它当 Path 用，
+            # 触发超车瞬间抛 AttributeError，车失控撞上前车。
+            res_path, res_s, res_d, res_active = super()._overtake_path(
+                msg, path, ego_s, x, y, sim_now
+            )
             if not self._overtake_active:
-                return result
+                # 退出后清掉窗口内提示，下次触发重新做全段投影。
+                self._lx_ov_hint = None
+                self._lx_ov_returning = False
+                self._lx_ov_ret_scale = 1.0
+                self._lx_ov_diag(msg, ego_s, "super", rd, heading_err, path)
+                return res_path, res_s, res_d, res_active
 
-            offset = self.cfg.OVERTAKE_OFFSET * self._overtake_scale
-            ramp = self._overtake_ramp_use
-            # 局部轨迹每帧都从车头重新生成。若 start=ego_s+ramp，偏移区
-            # 永远在车头前方，车永远走不进偏移段（日志里 d 只有 1.1m，
-            # 车没超过去反而顶到前车）。这里从车头位置就开始偏移。
-            start = 0.0
-            end = path.length
-            if end - start < 2.0 or abs(offset) < 0.05:
-                return result
-            local = path.offset_path(start, end, offset, ramp=min(ramp, end))
-            if local is None or local.is_empty:
-                return result
+            # 一旦开始回正就锁存到完成：障碍车检测会因目标抖动而时有时无，
+            # 若中途撤回“回正”，scale 会 0.57→0.07→1.0 来回跳，路径跟着甩。
+            returning_latched = bool(getattr(self, "_lx_ov_returning", False))
+            if returning_latched:
+                do_return = True
+            elif blocked and not lane_clear:
+                # 超车道被堵、但原车道正好有并排车：先减速落到它后面，
+                # 等 ±7m 让出空当再并线，避免横移时刮到它。
+                self._overtake_speed_cap = min(
+                    float(self._overtake_speed_cap), 4.0
+                )
+                do_return = False
+            else:
+                do_return = should_return
+
+            if do_return:
+                # 主动平顺回正：scale 从 1 线性降到 0（约 2.5s），同时按
+                # 原车道前车速度减速，保证并入原车道时有足够间距。
+                # 注意 super 每帧会把 _overtake_scale 重置为 1，所以回正
+                # 进度必须自己记在 _lx_ov_ret_scale 上。
+                if not getattr(self, "_lx_ov_returning", False):
+                    self._lx_ov_returning = True
+                    self._lx_ov_ret_scale = max(float(self._overtake_scale), 0.02)
+                    self._lx_ov_ret_last = sim_now
+                dt = sim_now - getattr(self, "_lx_ov_ret_last", sim_now)
+                dt = min(max(dt, 1.0 / 120.0), 0.25)
+                self._lx_ov_ret_last = sim_now
+                self._lx_ov_ret_scale = max(
+                    0.0, self._lx_ov_ret_scale - dt / 2.5
+                )
+                cap = 10.0 if flow is None else max(6.0, flow + 1.0)
+                self._overtake_speed_cap = min(
+                    float(self._overtake_speed_cap), cap
+                )
+                # 回正后仍按车流速度巡航，避免一退出超车就加速追上原车道
+                # 前车（日志里退出后跟车目标从 6 跳到 12.7，又贴上去）。
+                self._speed_cap = (
+                    cap if self._speed_cap is None
+                    else min(float(self._speed_cap), cap)
+                )
+                self._overtake_scale = self._lx_ov_ret_scale
+                if self._lx_ov_ret_scale <= 0.01:
+                    self._overtake_scale = 0.0
+                    self._overtake_active = False
+                    self._lx_ov_returning = False
+                    self._lx_ov_hint = None
+                    return path, ego_s, 0.0, False
+                base = self._static_path
+                if (
+                    base is not None
+                    and not base.is_empty
+                    and getattr(self, "_overtake_use_route", False)
+                ):
+                    off = self.cfg.OVERTAKE_OFFSET * self._lx_ov_ret_scale
+                    res_path = base.offset_path(
+                        self._overtake_route_start,
+                        self._overtake_route_end,
+                        off,
+                        ramp=self._overtake_ramp_use,
+                    )
+                    self._lx_ov_hint = None
+                    res_s, res_d, _ridx = res_path.project(x, y)
+            else:
+                self._lx_ov_returning = False
+                self._lx_ov_ret_scale = 1.0
+
+            # 不能用每帧从车头重新生成的 19m 局部轨迹做偏移：偏移目标会
+            # 跟随车头一起前移，车就一路往左漂。日志 20261210_111409 里
+            # 目标只 +3.3m，车却冲到 x=3003（越过中线 x=3000 三米），随后
+            # 满舵左右摆，最后停在障碍车后 4.5m 没超过去（距终点还有 64m）。
+            # super 的偏移段锁在静态路线的世界坐标上（_overtake_route_start
+            # / _overtake_route_end），这里只把它裁成车头附近约 90m 的
+            # 局部窗口使用，既保留世界锁定几何，又避免整条 4.7km 路线
+            # 参与后续投影而跳段。
+            p_s, _p_d, p_idx = res_path.project(
+                x, y, hint=getattr(self, "_lx_ov_hint", None)
+            )
+            self._lx_ov_hint = p_idx
+            lo = max(0.0, p_s - 12.0)
+            hi = min(res_path.length, p_s + 90.0)
+            if hi - lo < 2.0:
+                return res_path, res_s, res_d, res_active
+            pts = []
+            s = lo
+            while s < hi:
+                pts.append(res_path.point_at(s))
+                s += 0.75
+            pts.append(res_path.point_at(hi))
+            local = single.Path(pts)
+            if local.is_empty:
+                return res_path, res_s, res_d, res_active
             new_s, new_d, idx = local.project(x, y)
             self._hint = idx
             return local, new_s, new_d, True
+
+        def _lx_ov_diag(self, msg, ego_s, stage, rd, heading_err, path):
+            now = float(
+                getattr(getattr(msg, "scene_status", None), "used_time", 0.0)
+                or 0.0
+            )
+            if now - getattr(self, "_lx_ov_diag_t", -9.0) < 3.0:
+                return
+            self._lx_ov_diag_t = now
+            find_leads_fn = getattr(single, "find_leads", None)
+            leads = (
+                find_leads_fn(msg, path, ego_s, self.cfg)
+                if find_leads_fn else []
+            )
+            lead = leads[0] if leads else None
+            logger.info(
+                "[复杂超车] %s 未触发：rd=%.2f herr=%.1f° 前车=%s gap=%.1f speed=%.1f",
+                stage,
+                rd,
+                math.degrees(heading_err),
+                ("#" + str(getattr(lead.obstacle, "id", "?"))) if lead else "无",
+                float(lead.gap) if lead else -1.0,
+                float(lead.speed) if lead else -1.0,
+            )
 
         def step(self, msg):
             vc = super().step(msg)
@@ -1538,7 +1927,7 @@ def make_controller_class(single: ModuleType) -> type:
             return vc
 
         def _lx_green_block_lateral(self, msg, vc, *, road_guard: bool = False):
-            """路口连续横向控制（绿灯禁行、十字路口通行共用）。
+            """路口连续横向控制（绿灯禁行、十字/丁字路口通行共用）。
 
             旧 _lianxu_straight_mode 在 |d|>1.2m / |herr|>10° 处把前视
             14->18m、舵角上限 0.35->0.5/0.65/0.8 硬切换，纵向目标
@@ -1547,8 +1936,8 @@ def make_controller_class(single: ModuleType) -> type:
             横摆率/侧向加速度物理限幅 + 时间型舵角速率限制。
             recover 只用于日志/限速，不再把目标速度永久置 0。
 
-            road_guard=True 供十字路口通行复用：该元素静态路线是长直线，
-            额外做 offset/route_end/curve 守卫，弯道仍交回基础控制器。
+            road_guard=True 供十字/丁字路口通行复用：元素静态路线基本是
+            长直线，额外做 offset/route_end/curve 守卫，弯道仍交回基础控制器。
             """
             self._lx_mode = "base"
             self._lx_guard = "off"
@@ -1631,6 +2020,8 @@ def make_controller_class(single: ModuleType) -> type:
             self._lx_gb_last_yaw = yaw
             self._lx_gb_last_t = now
 
+            curve_ahead = False
+            in_curve = False
             if road_guard:
                 # 十字路口通行：静态路线基本为直线时才接管横向。
                 # 离路线过远、接近路线终点、前方 25m 内有弯，
@@ -1645,15 +2036,21 @@ def make_controller_class(single: ModuleType) -> type:
                 if route.length - s < 20.0:
                     self._lx_guard = "route_end"
                     return vc
-                dev = 0.0
+                dev_near = 0.0   # 25m 内：已到弯，交回 base 横向
+                dev_far = 0.0    # 40m 内：前方有弯，提前降速
                 for k in (1, 2, 3, 4):
                     hk = route.heading_at(
                         min(route.length, s + 25.0 * k / 4.0)
                     )
-                    dev = max(dev, abs(single.wrap_angle(hk - h0)))
-                if dev > math.radians(10.0):
-                    self._lx_guard = "curve"
-                    return vc
+                    dev_near = max(dev_near, abs(single.wrap_angle(hk - h0)))
+                    hk = route.heading_at(
+                        min(route.length, s + 40.0 * k / 4.0)
+                    )
+                    dev_far = max(dev_far, abs(single.wrap_angle(hk - h0)))
+                # 路口转弯不再交回 base（base 用 19m 局部轨迹，进弯 4s 航向
+                # 就 -51°，日志 164009）；改用静态路线 + 高舵角上限过弯。
+                in_curve = dev_near > math.radians(10.0)
+                curve_ahead = dev_far > math.radians(4.0) or in_curve
 
             # recover 迟滞：仅影响前视/限速/日志，不触发停车。
             ad = abs(d)
@@ -1689,6 +2086,10 @@ def make_controller_class(single: ModuleType) -> type:
                         LX_GB_LOOK_MIN + LX_GB_LOOK_GAIN * speed,
                     ),
                 )
+            # 路口转弯段：缩短前视贴紧弯心，避免转弯太晚甩进对向车道
+            # （日志 175911：d 到 +7.2m、航向误差 -53°）。
+            if in_curve:
+                ld = min(ld, 6.0)
             tx, ty = route.point_at(min(route.length, s + ld))
             beta = math.atan2(ty - y, tx - x)
             err = single.wrap_angle(beta - yaw)
@@ -1698,19 +2099,34 @@ def make_controller_class(single: ModuleType) -> type:
                 0.12,
                 min(0.60, LX_GB_K_YAW * math.sqrt(4.05 / max(speed, 1.0))),
             )
+            # 转弯段提高航向增益：弯心 err 接近 90°，0.35 增益只给约
+            # 0.55 舵（R≈7.4m 太宽，日志 182609 甩出 6m 冲对向），
+            # 0.70 增益能把舵打满到 0.85（R≈4.8m）贴弯。
+            k_psi = 0.70 if in_curve else LX_GB_K_PSI
             steer_des = (
-                -LX_GB_K_PSI * err
+                -k_psi * err
                 + LX_GB_K_D * d
                 + k_yaw * self._lx_gb_yaw_rate
             )
             # 物理限幅：横摆率 <=LX_GB_YAW_RATE_MAX，侧向加速度
             # <=LX_GB_LAT_ACCEL_MAX；steer=1 约等于 R=4.05m 满舵。
+            # 转弯段放宽上限：T 字路口是急弯，0.60 舵角对应 R≈6.75m 太宽、
+            # 会冲对向车道（日志 181317：航向 -67°、d +8.4m），放宽到
+            # 0.85（R≈4.8m）+ 横摆率 0.7rad/s，让车能转更小的弯。
             vv = max(speed, 0.5)
-            cap_yaw = LX_GB_YAW_RATE_MAX * 4.05 / vv
-            cap_lat = LX_GB_LAT_ACCEL_MAX * 4.05 / (vv * vv)
+            if in_curve:
+                yaw_max = 0.70
+                lat_max = 3.0
+                steer_cap_max = 0.85
+            else:
+                yaw_max = LX_GB_YAW_RATE_MAX
+                lat_max = LX_GB_LAT_ACCEL_MAX
+                steer_cap_max = LX_GB_STEER_CAP_MAX
+            cap_yaw = yaw_max * 4.05 / vv
+            cap_lat = lat_max * 4.05 / (vv * vv)
             cap = max(
                 LX_GB_STEER_CAP_MIN,
-                min(LX_GB_STEER_CAP_MAX, cap_yaw, cap_lat),
+                min(steer_cap_max, cap_yaw, cap_lat),
             )
             steer_des = max(-cap, min(cap, steer_des))
             rate = (
@@ -1730,13 +2146,26 @@ def make_controller_class(single: ModuleType) -> type:
             # 连续限速：误差越大越慢；基础目标 >0.2 时保留 1m/s 蠕行，
             # 让横向回正始终有运动可用。红灯/停止线/堵塞的 0 目标不覆盖。
             target = float(getattr(self, "_last_target", 0.0) or 0.0)
-            # 越过停止线后要尽快清空路口（含第二条斑马线），恢复到路口
-            # 正常速度；等待/接近阶段仍限 5m/s，避免横向振荡。
-            pass_cap = (
-                getattr(self.cfg, "INTERSECTION_SPEED", LX_GB_SPEED_CAP)
-                if getattr(self, "_lx_gb_passed", False)
-                else LX_GB_SPEED_CAP
-            )
+            # 丁字路口直道较长，按路口限速(8m/s)跑，避免 200s 超时；十字路口
+            # 有转弯，8m/s 会触发横向极限环（日志 154916：d/航向 ±13m/±50°），
+            # 降回 5m/s 保持稳定。绿灯禁行仍保留「越线前 5m/s 蠕行、越线后
+            # 恢复路口限速」的等待逻辑。
+            if road_guard:
+                if "十字" in scene:
+                    pass_cap = LX_GB_SPEED_CAP
+                else:
+                    pass_cap = getattr(
+                        self.cfg, "INTERSECTION_SPEED", LX_GB_SPEED_CAP
+                    )
+                # 前方 40m 内有弯：提前降到 2m/s，急弯需要更低速度贴弯。
+                if curve_ahead:
+                    pass_cap = min(pass_cap, 2.0)
+            else:
+                pass_cap = (
+                    getattr(self.cfg, "INTERSECTION_SPEED", LX_GB_SPEED_CAP)
+                    if getattr(self, "_lx_gb_passed", False)
+                    else LX_GB_SPEED_CAP
+                )
             base_cap = min(target, pass_cap)
             cap_d = base_cap - LX_GB_CAP_D_GAIN * max(ad - 0.3, 0.0)
             cap_h = base_cap - LX_GB_CAP_H_GAIN * math.degrees(ah)
@@ -1789,7 +2218,12 @@ def make_controller_class(single: ModuleType) -> type:
             # 横摆，mode 每 2.6s 翻转一次，最后冲出路面 9.7m、200s 超时重开。
             scene_name = str(self.scene_name)
             use_green_block = "禁行" in scene_name
-            use_straight_guard = "十字路口" in scene_name
+            # 丁字路口同样用连续横向律：基础控制器跟 19m 局部轨迹时，
+            # 日志 194916 在直线段上 d 摆到 ±3.4m、舵角 ±1.0，车左右冲。
+            # 该元素静态路线是长直线，交给 _lx_green_block_lateral 稳定。
+            use_straight_guard = (
+                "十字路口" in scene_name or "丁字路口" in scene_name
+            )
             if (
                 LX_GB_LATERAL_V2
                 and self.lianxu_scenario_idx == 5
@@ -2823,7 +3257,7 @@ def run_one_scene(
     controller.lianxu_scenario_idx = scenario.idx if scenario is not None else 0
     controller.lianxu_reverse_vertical = bool(
         scenario is not None
-        and scenario.idx in (1, 3)
+        and scenario.idx in (1, 3, 5)
         and any("垂直" in el.name for el in scenario.elements)
     )
     if controller.lianxu_reverse_vertical:
@@ -2831,9 +3265,29 @@ def run_one_scene(
             "[泊车] 检测到连续场景%d的垂直车位：本次使用倒车入位",
             scenario.idx,
         )
+
+    # 可选：启用跑动数据记录（CSV + JSONL），用于后续分析定位问题元素。
+    recorder = None
+    if getattr(args, "record", False) and VehicleDataRecorder is not None:
+        try:
+            tag = f"s{scenario.idx}" if scenario is not None else "s_auto"
+            recorder = VehicleDataRecorder(
+                output_dir=getattr(args, "record_dir", "data") or "data",
+                prefix=f"drive_{tag}",
+            )
+            recorder.start()
+        except Exception:
+            logger.exception("[记录] 初始化数据记录器失败，本次不记录")
+            recorder = None
+
     normal_end = False
+    # 控制器单帧异常时的兜底：本帧全刹车，避免车带着上一帧油门继续
+    # 往前冲撞上前车（日志 20261210_132307 复杂超车越界异常后车就撞了）。
+    # 下一帧仍尝试正常控制，恢复后解除。
+    drive_error_logged = False
     try:
         for msg, _frames in api.main_loop():
+
             try:
                 tracker.observe(msg)
             except Exception:
@@ -2845,10 +3299,27 @@ def run_one_scene(
                     overlay.enter_element(tracker.element_spec)
                 except Exception:
                     logger.exception("[覆盖] 应用元素参数失败，沿用当前参数")
-            vc = controller.step(msg)
+            try:
+                vc = controller.step(msg)
+                drive_error_logged = False
+            except Exception:
+                if not drive_error_logged:
+                    logger.exception("[驾驶] 控制器异常，本帧紧急制动")
+                    drive_error_logged = True
+                brake_fn = getattr(controller, "_brake", None)
+                vc = brake_fn() if callable(brake_fn) else VehicleControl()
+                vc.throttle = 0.0
+                vc.brake = 1.0
+            if recorder is not None:
+                try:
+                    recorder.record(msg, vc)
+                except Exception:
+                    logger.exception("[记录] 记录帧失败，继续驾驶")
             api.set_vehicle_control(vc)
         normal_end = True
     finally:
+        if recorder is not None:
+            recorder.close()
         controller.close()
         tracker.finish(normal_end)
         hub.tracker = None
@@ -3068,6 +3539,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-retry",
         action="store_true",
         help="关闭 single 的连续场景卡死自动重开（键盘重开仍可用）",
+    )
+    parser.add_argument(
+        "--record",
+        action="store_true",
+        help="启用跑动数据记录（输出到 --record-dir，默认 data/，生成 CSV + JSONL）",
+    )
+    parser.add_argument(
+        "--record-dir",
+        default="data",
+        help="跑动数据输出目录（配合 --record 使用，默认 data）",
     )
     parser.add_argument("--once", action="store_true", help="跑完一个场景后退出")
     parser.add_argument("--list", action="store_true", help="打印 5 个场景规格后退出")
