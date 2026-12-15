@@ -1,4 +1,4 @@
-"""AIC 单车 27 题 V15 独立运行版。每题可搜索 Scene01 到 Scene27，启动 python 27.py。"""
+"""AIC 单车 27 题 V49 独立运行版。每题可搜索 Scene01 到 Scene27，启动 python 27.py。"""
 import itertools
 import json
 import math
@@ -22,6 +22,7 @@ from metacar import (
     VehicleControl,
 )
 from typing import ClassVar
+from copy import copy
 from copy import deepcopy
 from metacar import SceneAPI
 
@@ -5329,136 +5330,3499 @@ class Scene10(SceneBase):
 
 
 # ================= 第 11 题  车辆变道  [s11_lane_change.py] =================
+class ChangePedals(BaseLongitudinal):
+    """第 11 题独立的起步与变道控制，不导入其他题。"""
+
+    def reset(self):
+        super().reset()
+        self._can_boost = False
+
+    def _reset_straight(self):
+        self._pedal_model = "change_v16"
+        self._still_time = 0.0
+        self._assist = False
+        self._start_age = 0.0
+        self._weak_time = 0.0
+        self._peak = 0.0
+        self._weak_start = None
+        self._soft_time = 0.0
+        self._response_lag = 0.0
+        self._coast_time = 0.0
+        self._launch_level = self.cfg.LAUNCH_PEDAL
+        self._launch_complete = False
+
+        self._probing = False
+        self._probe_done = False
+        self._probe_time = 0.0
+
+    def _identify(self, v, dt):
+        # 静摩擦附近也可能出现持续小加速度。用一次小幅增量验证响应后才允许常规油门。
+        self._start_age += dt
+        if self._pedal_model == "low_gain" or self._probe_done:
+            return
+        a = self._accel
+        self._peak = max(self._peak, abs(a))
+        if not self._can_boost or self._peak > 0.28 or self._start_age > 1.4 or v >= 0.18:
+            self._probe_done = True
+            self._probing = False
+            return
+        if self._probing:
+            self._probe_time += dt
+            if self._probe_time >= 0.42:
+                self._probing = False
+                self._probe_done = True
+                if 0.015 <= a - self._weak_start <= 0.065 and 0.08 <= a < 0.18:
+                    self._pedal_model = "low_gain"
+            return
+        if self._start_age > 0.65:
+            self._probe_done = True
+            return
+        if 0.060 < a < 0.14 and 0.0034 <= self.last_throttle <= 0.0036:
+            if self._weak_time and abs(a - self._weak_start) > 0.035:
+                self._weak_time = 0.0
+            if self._weak_time == 0.0:
+                self._weak_start = a
+                self._response_lag = clamp(self._start_age - dt - 1.0 / 30.0, 0.0, 0.18)
+            self._weak_time += dt
+        else:
+            self._weak_time = 0.0
+        if self._weak_time >= 0.16 - 1e-6 and v > 0.009:
+            self._probing = True
+
+    def _update_launch(self, v, error, weak, dt):
+        # 低速抖动不等于起步成功。退出、重新启动使用不同的速度阈值。
+        if weak or not self._can_boost or error < 0.55:
+            self._assist = False
+            self._still_time = 0.0
+            self._launch_level = self.cfg.LAUNCH_PEDAL
+            self._launch_complete = True
+            return
+        if v >= (2.05 if self._assist else 0.90):
+            self._launch_complete = True
+            self._assist = False
+            self._still_time = 0.0
+            self._launch_level = self.cfg.LAUNCH_PEDAL
+        elif v < 0.50:
+            self._still_time += dt
+            if self._still_time >= 0.85:
+                self._assist = True
+                self._launch_complete = False
+        else:
+            self._still_time = 0.0
+
+    def _launch(self, measured, dt):
+        # 起步阶段不以单帧的轻微移动触发降油。迟迟没有建立牵引时缓增开度。
+        base = self.cfg.LAUNCH_PEDAL
+        self.drive_mode = "change_v16_assist" if self._assist else "change_v16_launch"
+        if self._assist:
+            # 只在持续低速且允许通行时补偿动力死区，车速开始上升后仍维持牵引。
+            rate = clamp(0.0011 * (0.58 - self.filtered_accel), -0.0018, 0.00036)
+            self._launch_level = clamp(self._launch_level + rate * dt, 0.0023, 0.0048)
+        if measured >= 1.45:
+            self.drive_mode = "change_v16_soft"
+            self._launch_level = base
+            return min(self.cfg.MAX_THROTTLE, 0.0013)
+        if measured > 0.75 and not self._assist:
+            self.drive_mode = "change_v16_soft"
+            return min(self.cfg.MAX_THROTTLE, base, max(0.0020, self.last_throttle - 0.004 * dt))
+        # 发生明显加速并收油后，平滑恢复到维持牵引所需的开度。
+        pedal = self._launch_level
+        if self._last_speed is not None and self.last_throttle < pedal:
+            pedal = min(pedal, self.last_throttle + 0.006 * dt)
+        return min(self.cfg.MAX_THROTTLE, pedal)
+
+    def _straight_command(self, v, target, dt):
+        """复用基类的实测加速度采样接口。转向由场景的路径跟踪独立计算。"""
+        self._identify(v, dt)
+        a, af = self._accel, self.filtered_accel
+        measured = max(a, af)
+        cfg = self.cfg
+        if self._pedal_model == "low_gain" and measured > 2.3:
+            self._pedal_model = "change_v16"
+            self._peak = max(self._peak, measured)
+        weak = self._pedal_model == "low_gain"
+        # 仅在普通巡航超目标时等待滑行响应，外部限速及避障由场景优先处理。
+        error = target - v
+        self._coast_time = self._coast_time + dt if error < -0.14 else 0.0
+        self._update_launch(v, error, weak, dt)
+        if measured >= 3.1 or af >= 2.35:
+            self.drive_mode = "change_v16_ease"
+            return 0.0, 0.0
+        if self._probing and error >= 0.55:
+            self.drive_mode = "change_v16_probe"
+            return min(cfg.MAX_THROTTLE, cfg.LAUNCH_PEDAL + 0.0007), 0.0
+        if not weak and not self._launch_complete and self._can_boost:
+            return self._launch(measured, dt), 0.0
+        # 在正常弯道留出惯性余量。实际超过目标且滑行不足时才逐渐加刹车。
+        lead = clamp(self._response_lag + 0.05, 0.08, 0.22) if weak else 0.24
+        predicted = v + lead * max(0.0, measured)
+        if error < -0.24 or (self.last_brake > 0 and error < -0.045):
+            if error > -1.8 and self.last_brake <= 0 and self._coast_time < 0.35:
+                self.drive_mode = "change_v16_coast"
+                return 0.0, 0.0
+            self.drive_mode = "change_v16_trim"
+            want = min(1.05, max(0.0, -error))
+            natural = 0.13 + 0.22 * v if weak else 0.27 + 0.023 * v
+            pressure = clamp(
+                (want - natural) / (9.0 if weak else 32.0), 0.0, 0.065 if weak else 0.016
+            )
+            if min(a, af) < -1.4:
+                pressure = 0.0
+            return 0.0, min(cfg.MAX_BRAKE, pressure, self.last_brake + 0.055 * dt)
+        if self.last_brake > 0:
+            self.drive_mode = "change_v16_coast"
+            return 0.0, 0.0
+        # 仅经持续低增益响应确认的模型使用常规开度。
+        if weak:
+            self.drive_mode = "change_v16_track"
+            desired = clamp(1.5 * (target - predicted - 0.025), -0.7, 1.0)
+            u = (desired + 0.22 * v + 0.13) / (18.0 + 42.0 * math.exp(-v / 1.6))
+            return clamp(u, 0.0, min(cfg.MAX_THROTTLE, 0.10, self.last_throttle + dt * 0.085)), 0.0
+
+        # 先在小开度下建立牵引，防止时延期间油门累积。加速度突升时优先卸力。
+        if measured > 1.30 or (v < 0.35 and a > 0.8):
+            self._soft_time = 0.16
+        else:
+            self._soft_time = max(0.0, self._soft_time - dt)
+        if self._soft_time > 0:
+            self.drive_mode = "change_v16_soft"
+            return min(cfg.MAX_THROTTLE, 0.0012), 0.0
+
+        # 连续驱动。随车速逐步放宽允许开度，接近巡航后停止追逐微小速度差。
+        reserve = clamp((v - 1.45) / 1.70, 0.0, 1.0)
+        upper = 0.0040 + reserve * 0.0050
+        if v < 0.8:
+            upper = cfg.LAUNCH_PEDAL
+        near = target - predicted
+        self.drive_mode = "change_v16_cruise" if abs(near) < 0.20 else "change_v16_drive"
+        desired = clamp(1.10 * (near - 0.05), -0.60, 0.72)
+        if 0 <= near < 0.09 and abs(af) < 0.09:
+            desired = 0.0
+        response = max(af, 0.60 * a) if a > 0.20 else af
+        rate = clamp(
+            (0.006 + 0.004 * reserve) * (desired - response),
+            -0.015 - 0.010 * reserve,
+            0.0030 + 0.002 * reserve,
+        )
+        u = clamp(self.last_throttle + rate * dt, 0.00065, upper)
+        if a - af > 0.40 and a > 0.60:
+            u = min(u, max(0.0015, self.last_throttle * 0.65))
+        if near < -0.045:
+            u = min(u, 0.00065)
+        if v > target + 0.14:
+            u = 0.0
+        return min(cfg.MAX_THROTTLE, u), 0.0
+
+
 class Scene11(SceneBase):
+    """起点和终点位于平行车道时，换道一次，随后沿目标车道行驶。"""
+
     NUMBER = 11
     TITLE = "车辆变道"
     KIND = SceneKind.DRIVE
-    SETTINGS = {
-        "CRUISE_SPEED": 8.0,
+    SETTINGS: ClassVar[dict] = {
         "STATIC_OBSTACLE_SIDE": 4.5,
         "CLEAR_SECONDS": 0.45,
+        "LAUNCH_PEDAL": 0.0035,
+        "CRUISE_SPEED": 2.40,
+        "STRAIGHT_SPEED": 2.40,
+        "LATERAL_ACCEL": 1.5,
+        "LOOKAHEAD_MIN": 1.85,
+        "LOOKAHEAD_GAIN": 0.35,
+        "STEERING_RATE": 0.085,
     }
     CHANGE_LANE = True
     CROSSING = True
+    LOG_ALL = True
+    PEDALS = ChangePedals
+
+    def _entry_clear(self, msg, axis, start, shift, length):
+        # 起步时速度接近零，单按当前车速外推可能遗漏变道终点附近的障碍。
+        if not self._free_gap(msg, axis, start, shift, seconds=4.5):
+            return False
+        return self._free_gap(msg, axis, start + max(0.0, length - 4.0), shift, seconds=0.0)
+
+    def _drive_path(self, msg, path, ego_s, x, y, goal):
+        self._waiting_for_gap = False
+        # 共享引擎切题或重置时清空 _drive_plan。局部轨迹的滚动不应撤销并线。
+        if self._drive_plan is not None and self._drive_plan is getattr(self, "_merge", None):
+            planned, finish = self._drive_plan
+            at, d, _ = planned.project(x, y)
+            if planned.close_to(x, y, at, 3.0) and (
+                goal is None or math.dist(goal, self._merge_goal) < 0.8
+            ):
+                if at < 0.50 and msg.main_vehicle.speed < 0.20:
+                    self._waiting_for_gap = not self._entry_clear(msg, *self._entry)
+                if at >= finish:
+                    self._static_avoid_dir = 0.0
+                return planned, at, d
+            self._drive_plan = None
+            self._static_avoid_dir = 0.0
+        if goal is None or self._drive_plan is not None:
+            return super()._drive_path(msg, path, ego_s, x, y, goal)
+        # 用车道方向作纵轴，避免把连接起终点的斜线当作车道中心线。
+        angle = ego_yaw(msg)
+        lane = self._lane_at(x, y, angle)
+        for mapped, center in self._lane_index:
+            if mapped is lane:
+                at, _, _ = center.project(x, y)
+                angle = center.smooth_heading(at)
+                break
+        ux, uy = math.cos(angle), math.sin(angle)
+        dx, dy = goal[0] - x, goal[1] - y
+        distance, shift = dx * ux + dy * uy, dy * ux - dx * uy
+        if not (8.0 <= distance <= 120.0 and 2.0 <= abs(shift) <= 5.3):
+            return super()._drive_path(msg, path, ego_s, x, y, goal)
+
+        def point(s, d):
+            return x + ux * s - uy * d, y + uy * s + ux * d
+
+        axis = Path([point(-55.0, 0.0), point(distance + 8.0, 0.0)])
+        start = 55.0
+        length = min(16.0, 0.75 * distance)
+        for ob, _, _ in find_static_blockers(msg, self.cfg):
+            ds, side = axis.nearby(ob.pos_x, ob.pos_y, start)
+            if 0.0 < ds < distance and abs(side) < 1.55:
+                length = min(length, ds + 0.20)
+        # 不允许跨实线或在车流中强行挤入。等待期间保留车身保护。
+        if (
+            length < 6.0
+            or not self._permitted(lane, shift)
+            or not self._entry_clear(msg, axis, start, shift, length)
+        ):
+            self._waiting_for_gap = True
+            return axis, start, 0.0
+        count = math.ceil(length / 0.32)
+        pts = [point(length * j / count, shift * smoothstep(j / count)) for j in range(count + 1)]
+        pts.extend([goal, point(distance + 2.0, shift)])
+        planned = Path(pts)
+        finish = planned.s[count]
+        self._entry = (axis, start, shift, length)
+        self._merge_goal = goal
+        self._static_avoid_dir = math.copysign(1.0, shift)
+        self._merge = self._drive_plan = (planned, finish)
+        return planned, 0.0, 0.0
+
+    def _base_speed(self, msg, path, ego_s, sim_now):
+        cap = super()._base_speed(msg, path, ego_s, sim_now)
+        return 0.0 if self._waiting_for_gap else cap
+
+    def _blinkers(self, path, ego_s, forward):
+        if (
+            forward
+            and self._drive_plan is not None
+            and self._drive_plan is getattr(self, "_merge", None)
+        ):
+            return self._static_avoid_dir > 0, self._static_avoid_dir < 0
+        return super()._blinkers(path, ego_s, forward)
+
+    def _pedals(self, msg, speed, target, now, forward, waiting):
+        c = self.longitudinal
+        if self._urgent or not forward or target <= 0:
+            return c.command(speed, 0.0, now, straight=False)
+        c._can_boost = (
+            not waiting
+            and not self._urgent
+            and self._path_source in ("trajectory", "route")
+            and target >= 1.5
+            and target >= self._dbg["base"] - 1e-6
+        )
+        u, b = c.command(speed, target, now, straight=True)
+        constrained = target < self._dbg["base"] - 1e-6 or self._speed_cap < self.cfg.CRUISE_SPEED
+        if constrained and speed > target:
+            # 路口、障碍物等外部约束优先于正常弯道的舒适性调节。
+            return 0.0, max(b, min(self.cfg.MAX_BRAKE, 0.18 * (speed - target)))
+        return u, b
 
 
 # ================= 第 12 题  辅路驶入、驶出  [s12_service_road.py] =================
+class ServicePedals(BaseLongitudinal):
+    """第 12 题独立的起步与弯道控制，不导入其他题。"""
+
+    def reset(self):
+        super().reset()
+        self._can_boost = False
+
+    def _reset_straight(self):
+        self._pedal_model = "service_v17"
+        self._still_time = 0.0
+        self._assist = False
+        self._start_age = 0.0
+        self._weak_time = 0.0
+        self._peak = 0.0
+        self._weak_start = None
+        self._soft_time = 0.0
+        self._response_lag = 0.0
+        self._coast_time = 0.0
+        self._launch_level = self.cfg.LAUNCH_PEDAL
+        self._launch_complete = False
+
+        self._probing = False
+        self._probe_done = False
+        self._probe_time = 0.0
+
+    def _identify(self, v, dt):
+        # 静摩擦附近也可能出现持续小加速度。用一次小幅增量验证响应后才允许常规油门。
+        self._start_age += dt
+        if self._pedal_model == "low_gain" or self._probe_done:
+            return
+        a = self._accel
+        self._peak = max(self._peak, abs(a))
+        if not self._can_boost or self._peak > 0.28 or self._start_age > 1.4 or v >= 0.18:
+            self._probe_done = True
+            self._probing = False
+            return
+        if self._probing:
+            self._probe_time += dt
+            if self._probe_time >= 0.42:
+                self._probing = False
+                self._probe_done = True
+                if 0.015 <= a - self._weak_start <= 0.065 and 0.08 <= a < 0.18:
+                    self._pedal_model = "low_gain"
+            return
+        if self._start_age > 0.65:
+            self._probe_done = True
+            return
+        if 0.060 < a < 0.14 and 0.0034 <= self.last_throttle <= 0.0036:
+            if self._weak_time and abs(a - self._weak_start) > 0.035:
+                self._weak_time = 0.0
+            if self._weak_time == 0.0:
+                self._weak_start = a
+                self._response_lag = clamp(self._start_age - dt - 1.0 / 30.0, 0.0, 0.18)
+            self._weak_time += dt
+        else:
+            self._weak_time = 0.0
+        if self._weak_time >= 0.16 - 1e-6 and v > 0.009:
+            self._probing = True
+
+    def _update_launch(self, v, error, weak, dt):
+        # 低速抖动不等于起步成功。退出、重新启动使用不同的速度阈值。
+        if weak or not self._can_boost or error < 0.55:
+            self._assist = False
+            self._still_time = 0.0
+            self._launch_level = self.cfg.LAUNCH_PEDAL
+            self._launch_complete = True
+            return
+        if v >= (2.05 if self._assist else 0.90):
+            self._launch_complete = True
+            self._assist = False
+            self._still_time = 0.0
+            self._launch_level = self.cfg.LAUNCH_PEDAL
+        elif v < 0.50:
+            self._still_time += dt
+            if self._still_time >= 0.85:
+                self._assist = True
+                self._launch_complete = False
+        else:
+            self._still_time = 0.0
+
+    def _launch(self, measured, dt):
+        # 起步阶段不以单帧的轻微移动触发降油。迟迟没有建立牵引时缓增开度。
+        base = self.cfg.LAUNCH_PEDAL
+        self.drive_mode = "service_v17_assist" if self._assist else "service_v17_launch"
+        if self._assist:
+            # 只在持续低速且允许通行时补偿动力死区，车速开始上升后仍维持牵引。
+            rate = clamp(0.0011 * (0.58 - self.filtered_accel), -0.0018, 0.00036)
+            self._launch_level = clamp(self._launch_level + rate * dt, 0.0023, 0.0048)
+        if measured >= 1.45:
+            self.drive_mode = "service_v17_soft"
+            self._launch_level = base
+            return min(self.cfg.MAX_THROTTLE, 0.0013)
+        if measured > 0.75 and not self._assist:
+            self.drive_mode = "service_v17_soft"
+            return min(self.cfg.MAX_THROTTLE, base, max(0.0020, self.last_throttle - 0.004 * dt))
+        # 发生明显加速并收油后，平滑恢复到维持牵引所需的开度。
+        pedal = self._launch_level
+        if self._last_speed is not None and self.last_throttle < pedal:
+            pedal = min(pedal, self.last_throttle + 0.006 * dt)
+        return min(self.cfg.MAX_THROTTLE, pedal)
+
+    def _straight_command(self, v, target, dt):
+        """复用基类的实测加速度采样接口。转向由场景的路径跟踪独立计算。"""
+        self._identify(v, dt)
+        a, af = self._accel, self.filtered_accel
+        measured = max(a, af)
+        cfg = self.cfg
+        if self._pedal_model == "low_gain" and measured > 2.3:
+            self._pedal_model = "service_v17"
+            self._peak = max(self._peak, measured)
+        weak = self._pedal_model == "low_gain"
+        # 仅在普通巡航超目标时等待滑行响应，外部限速及避障由场景优先处理。
+        error = target - v
+        self._coast_time = self._coast_time + dt if error < -0.14 else 0.0
+        self._update_launch(v, error, weak, dt)
+        if measured >= 3.1 or af >= 2.35:
+            self.drive_mode = "service_v17_ease"
+            return 0.0, 0.0
+        if self._probing and error >= 0.55:
+            self.drive_mode = "service_v17_probe"
+            return min(cfg.MAX_THROTTLE, cfg.LAUNCH_PEDAL + 0.0007), 0.0
+        if not weak and not self._launch_complete and self._can_boost:
+            return self._launch(measured, dt), 0.0
+        # 在正常弯道留出惯性余量。实际超过目标且滑行不足时才逐渐加刹车。
+        lead = clamp(self._response_lag + 0.05, 0.08, 0.22) if weak else 0.24
+        predicted = v + lead * max(0.0, measured)
+        if error < -0.24 or (self.last_brake > 0 and error < -0.045):
+            if error > -1.8 and self.last_brake <= 0 and self._coast_time < 0.35:
+                self.drive_mode = "service_v17_coast"
+                return 0.0, 0.0
+            self.drive_mode = "service_v17_trim"
+            want = min(1.05, max(0.0, -error))
+            natural = 0.13 + 0.22 * v if weak else 0.27 + 0.023 * v
+            pressure = clamp(
+                (want - natural) / (9.0 if weak else 32.0), 0.0, 0.065 if weak else 0.016
+            )
+            if min(a, af) < -1.4:
+                pressure = 0.0
+            return 0.0, min(cfg.MAX_BRAKE, pressure, self.last_brake + 0.055 * dt)
+        if self.last_brake > 0:
+            self.drive_mode = "service_v17_coast"
+            return 0.0, 0.0
+        # 仅经持续低增益响应确认的模型使用常规开度。
+        if weak:
+            self.drive_mode = "service_v17_track"
+            desired = clamp(1.5 * (target - predicted - 0.025), -0.7, 1.0)
+            u = (desired + 0.22 * v + 0.13) / (18.0 + 42.0 * math.exp(-v / 1.6))
+            return clamp(u, 0.0, min(cfg.MAX_THROTTLE, 0.10, self.last_throttle + dt * 0.085)), 0.0
+
+        # 先在小开度下建立牵引，防止时延期间油门累积。加速度突升时优先卸力。
+        if measured > 1.30 or (v < 0.35 and a > 0.8):
+            self._soft_time = 0.16
+        else:
+            self._soft_time = max(0.0, self._soft_time - dt)
+        if self._soft_time > 0:
+            self.drive_mode = "service_v17_soft"
+            return min(cfg.MAX_THROTTLE, 0.0012), 0.0
+
+        # 连续驱动。随车速逐步放宽允许开度，接近巡航后停止追逐微小速度差。
+        reserve = clamp((v - 1.45) / 1.70, 0.0, 1.0)
+        upper = 0.0040 + reserve * 0.0050
+        if v < 0.8:
+            upper = cfg.LAUNCH_PEDAL
+        near = target - predicted
+        self.drive_mode = "service_v17_cruise" if abs(near) < 0.20 else "service_v17_drive"
+        desired = clamp(1.10 * (near - 0.05), -0.60, 0.72)
+        if 0 <= near < 0.09 and abs(af) < 0.09:
+            desired = 0.0
+        response = max(af, 0.60 * a) if a > 0.20 else af
+        rate = clamp(
+            (0.006 + 0.004 * reserve) * (desired - response),
+            -0.015 - 0.010 * reserve,
+            0.0030 + 0.002 * reserve,
+        )
+        u = clamp(self.last_throttle + rate * dt, 0.00065, upper)
+        if a - af > 0.40 and a > 0.60:
+            u = min(u, max(0.0015, self.last_throttle * 0.65))
+        if near < -0.045:
+            u = min(u, 0.00065)
+        if v > target + 0.14:
+            u = 0.0
+        return min(cfg.MAX_THROTTLE, u), 0.0
+
+
 class Scene12(SceneBase):
+    """辅路提前看弯，缓弯保持速度，避免目标变化触发反复制动。"""
+
     NUMBER = 12
     TITLE = "辅路驶入、驶出"
     KIND = SceneKind.DRIVE
-    SETTINGS = {
-        "CRUISE_SPEED": 8.0,
-        "LATERAL_ACCEL": 1.5,
-        "LOOKAHEAD_GAIN": 0.40,
+    SETTINGS: ClassVar[dict] = {
+        "CLEAR_SECONDS": 0.45,
+        "LATERAL_ACCEL": 1.15,
+        "LOOKAHEAD_MIN": 1.90,
+        "LOOKAHEAD_GAIN": 0.38,
+        "STEERING_RATE": 0.085,
+        "LAUNCH_PEDAL": 0.0035,
+        "CRUISE_SPEED": 3.30,
+        "STRAIGHT_SPEED": 3.30,
     }
-    CROSSING = False
+    CROSSING = True
+    PEDALS = ServicePedals
+    LOG_ALL = True
+
+    def _select_path(self, msg):
+        """分流口仅在全局路线连续、通向检查点且当前位置吻合时纠正直行轨迹。"""
+        local = super()._select_path(msg)
+        route = self._static_path
+        if self._path_source != "trajectory" or route is None or route.is_empty:
+            return local
+        _, goal = self._goal(msg)
+        if not goal or max(route.seg_len) > 6.0:
+            return local
+        end_s, _, _ = route.project(*goal)
+        if not route.close_to(*goal, end_s, 1.25):
+            return local
+        x, y = msg.pose_gnss.pos_x, msg.pose_gnss.pos_y
+        rs, _, idx = route.project(x, y, hint=self._route_hint)
+        ls, _, _ = local.project(x, y)
+        if (
+            end_s <= rs or not route.close_to(x, y, rs, 1.25)
+            or abs(wrap_angle(route.smooth_heading(rs) - ego_yaw(msg))) > 0.55
+        ):
+            return local
+        # 局部轨迹还在沿主路直行，但到达检查点的全局路线已经分岔。
+        span = min(16.0, local.length - ls, end_s - rs)
+        if span < 4.0:
+            return local
+        if math.dist(route.point_at(rs + span), local.point_at(ls + span)) < 1.35:
+            return local
+        if local.max_curvature_ahead(ls, span, step=1.0) > 0.025:
+            return local
+        self._path_source = "route"
+        self._route_hint = idx
+        return route
+
+    @staticmethod
+    def _curve_limit(path, s, budget, limit):
+        # 按弧长估计曲率，使用较缓的进弯减速度，给车辆留出滑行距离。
+        for i in range(11):
+            pos = s + i * 1.5
+            if pos > path.length:
+                break
+            lo, hi = max(0.0, pos - 1.9), min(path.length, pos + 1.9)
+            if hi - lo < 1.8:
+                continue
+            k = abs(wrap_angle(path.smooth_heading(hi) - path.smooth_heading(lo))) / (hi - lo)
+            if k > 1e-4:
+                limit = min(limit, math.sqrt(budget / k + 2 * 0.36 * max(0.0, pos - s - 2.0)))
+        return limit
+
+    def _base_speed(self, msg, path, ego_s, sim_now):
+        fresh = self._base_target is None
+        cap = super()._base_speed(msg, path, ego_s, sim_now)
+        budget = self.cfg.LATERAL_ACCEL
+        cap = self._curve_limit(path, ego_s, budget, cap)
+        if self._measure_path is not path:
+            cap = self._curve_limit(self._measure_path, self._measure_s, budget, cap)
+        # 只平滑本题的巡航指令。路牌限速和后续的避障约束仍然优先。
+        dt = self._frame_dt
+        self._plan_speed = (
+            cap if fresh else clamp(cap, self._plan_speed - 0.40 * dt, self._plan_speed + 0.28 * dt)
+        )
+        return min(self._plan_speed, self._speed_cap, self.cfg.RULE_LIMIT, self.cfg.MAX_SPEED)
+
+    def _pedals(self, msg, speed, target, now, forward, waiting):
+        c = self.longitudinal
+        if self._urgent or not forward or target <= 0:
+            return c.command(speed, 0.0, now, straight=False)
+        c._can_boost = (
+            not waiting
+            and not self._urgent
+            and self._path_source in ("trajectory", "route")
+            and target >= 1.5
+            and target >= self._dbg["base"] - 1e-6
+        )
+        u, b = c.command(speed, target, now, straight=True)
+        constrained = target < self._dbg["base"] - 1e-6 or self._speed_cap < self.cfg.CRUISE_SPEED
+        if constrained and speed > target:
+            # 路口、障碍物等外部约束优先于正常弯道的舒适性调节。
+            return 0.0, max(b, min(self.cfg.MAX_BRAKE, 0.18 * (speed - target)))
+        return u, b
 
 
 # ================= 第 13 题  环岛驶入、驶出  [s13_roundabout.py] =================
+class RoundaboutPedals(BaseLongitudinal):
+    """第 13 题独立的起步与弯道控制，不导入其他题。"""
+
+    def reset(self):
+        super().reset()
+        self._can_boost = False
+        self._wheel = 0.0
+
+    def _reset_straight(self):
+        self._moving_seen = False
+        self._unload = 0.0
+        self._turn_time = 0.0
+        self._pedal_model = "round_v19"
+        self._still_time = 0.0
+        self._assist = False
+        self._start_age = 0.0
+        self._weak_time = 0.0
+        self._peak = 0.0
+        self._weak_start = None
+        self._soft_time = 0.0
+        self._response_lag = 0.0
+        self._coast_time = 0.0
+        self._launch_level = self.cfg.LAUNCH_PEDAL
+        self._launch_complete = False
+
+        self._probing = False
+        self._probe_done = False
+        self._probe_time = 0.0
+
+    def _identify(self, v, dt):
+        # 静摩擦附近也可能出现持续小加速度。用一次小幅增量验证响应后才允许常规油门。
+        self._start_age += dt
+        if self._pedal_model == "low_gain" or self._probe_done:
+            return
+        a = self._accel
+        self._peak = max(self._peak, abs(a))
+        if (
+            not self._can_boost
+            or self._peak > 0.28
+            or self._start_age > 1.4
+            or v >= 0.18
+        ):
+            self._probe_done = True
+            self._probing = False
+            return
+        if self._probing:
+            self._probe_time += dt
+            if self._probe_time >= 0.42:
+                self._probing = False
+                self._probe_done = True
+                if 0.015 <= a - self._weak_start <= 0.065 and 0.08 <= a < 0.18:
+                    self._pedal_model = "low_gain"
+            return
+        if self._start_age > 0.65:
+            self._probe_done = True
+            return
+        if 0.060 < a < 0.14 and 0.0034 <= self.last_throttle <= 0.0036:
+            if self._weak_time and abs(a - self._weak_start) > 0.035:
+                self._weak_time = 0.0
+            if self._weak_time == 0.0:
+                self._weak_start = a
+                self._response_lag = clamp(self._start_age - dt - 1.0 / 30.0, 0.0, 0.18)
+            self._weak_time += dt
+        else:
+            self._weak_time = 0.0
+        if self._weak_time >= 0.16 - 1e-6 and v > 0.009:
+            self._probing = True
+
+    def _update_launch(self, v, error, weak, dt):
+        # 低速抖动不等于起步成功。退出、重新启动使用不同的速度阈值。
+        if weak or not self._can_boost or error < 0.55:
+            self._assist = False
+            self._still_time = 0.0
+            self._launch_level = self.cfg.LAUNCH_PEDAL
+            self._launch_complete = True
+            return
+        if v >= (2.05 if self._assist else 0.90):
+            self._launch_complete = True
+            self._assist = False
+            self._still_time = 0.0
+            self._launch_level = self.cfg.LAUNCH_PEDAL
+        elif v < 0.50:
+            self._still_time += dt
+            if self._still_time >= 0.85:
+                self._assist = True
+                self._launch_complete = False
+        else:
+            self._still_time = 0.0
+
+    def _launch(self, measured, dt):
+        # 起步阶段不以单帧的轻微移动触发降油。迟迟没有建立牵引时缓增开度。
+        base = self.cfg.LAUNCH_PEDAL
+        self.drive_mode = "round_v19_assist" if self._assist else "round_v19_launch"
+        if self._assist:
+            # 只在持续低速且允许通行时补偿动力死区，车速开始上升后仍维持牵引。
+            rate = clamp(0.0011 * (0.58 - self.filtered_accel), -0.0018, 0.00036)
+            self._launch_level = clamp(self._launch_level + rate * dt, 0.0023, 0.0047)
+        if measured >= 1.45:
+            self.drive_mode = "round_v19_soft"
+            self._launch_level = base
+            return min(self.cfg.MAX_THROTTLE, 0.0013)
+        if measured > 0.75 and not self._assist:
+            self.drive_mode = "round_v19_soft"
+            return min(
+                self.cfg.MAX_THROTTLE,
+                base,
+                max(0.0020, self.last_throttle - 0.004 * dt),
+            )
+        # 发生明显加速并收油后，平滑恢复到维持牵引所需的开度。
+        pedal = self._launch_level
+        if self._last_speed is not None and self.last_throttle < pedal:
+            pedal = min(pedal, self.last_throttle + 0.006 * dt)
+        return min(self.cfg.MAX_THROTTLE, pedal)
+
+    def _turn_command(self, v, target, dt, measured):
+        """只处理已经正常行驶后在急弯中的失速，不改变首次起步。"""
+        if v >= 1.0:
+            self._moving_seen = True
+        if (
+            not self._can_boost
+            or not self._moving_seen
+            or self._pedal_model == "low_gain"
+        ):
+            self._turn_time = 0.0
+            self._unload = 0.0
+            return None
+        # 弯中持续掉速时保留牵引，不再套用起步油门上限。
+        turning = self._wheel >= 0.42 or self._unload > 0.0
+        if not turning or v > target + 0.08 or self.last_brake > 0:
+            self._turn_time = self._unload = 0.0
+            return None
+        self._turn_time = self._turn_time + dt if v < 0.10 else 0.0
+        if self._turn_time > 0.55:
+            # 满舵下长时间不动，保持同一转向方向，逐步回正减小阻力。
+            self._unload = min(0.78, self._unload + 0.64 * dt)
+        elif v > 0.50:
+            self._unload = max(0.0, self._unload - 0.78 * dt)
+        self._assist = False
+        self._still_time = self._turn_time
+        self._launch_complete = True
+        self.drive_mode = "round_v19_recover" if self._unload else "round_v19_turn"
+        if measured >= 1.25 or (v < 0.45 and measured >= 0.85):
+            self.drive_mode = "round_v19_soft"
+            return min(self.cfg.MAX_THROTTLE, 0.0012), 0.0
+        # 根据实测速度趋势补油。慢速时限制上限，避免恢复附着后突然冲出。
+        projected = v + 0.27 * max(0.0, measured)
+        desired = clamp(1.10 * (target - 0.06 - projected), -0.40, 0.55)
+        feedback = max(self.filtered_accel, 0.7 * self._accel)
+        rate = clamp(0.008 * (desired - feedback), -0.019, 0.0065)
+        if v < 0.30:
+            rate = min(rate, 0.0011)
+        cap = 0.0058 + 0.0047 * clamp((v - 0.06) / 0.60, 0.0, 1.0)
+        if self._unload and v < 0.40:
+            cap = min(cap, 0.0055)
+        if self._wheel < 0.68:
+            cap = min(cap, 0.0058 + 0.0047 * max(0.0, (self._wheel - 0.42) / 0.26))
+        pedal = clamp(self.last_throttle + rate * dt, 0.0, cap)
+        if projected > target + 0.045:
+            pedal = min(pedal, 0.0012)
+        return min(self.cfg.MAX_THROTTLE, pedal), 0.0
+
+    def _straight_command(self, v, target, dt):
+        """复用基类的实测加速度采样接口。转向由场景的路径跟踪独立计算。"""
+        self._identify(v, dt)
+        a, af = self._accel, self.filtered_accel
+        measured = max(a, af)
+        cfg = self.cfg
+        if self._pedal_model == "low_gain" and measured > 2.3:
+            self._pedal_model = "round_v19"
+            self._peak = max(self._peak, measured)
+        weak = self._pedal_model == "low_gain"
+        # 仅在普通巡航超目标时等待滑行响应，外部限速及避障由场景优先处理。
+        error = target - v
+        self._coast_time = self._coast_time + dt if error < -0.14 else 0.0
+        self._update_launch(v, error, weak, dt)
+        if measured >= 3.1 or af >= 2.35:
+            self.drive_mode = "round_v19_ease"
+            return 0.0, 0.0
+        turn = self._turn_command(v, target, dt, measured)
+        if turn is not None:
+            return turn
+        if self._probing and error >= 0.55:
+            self.drive_mode = "round_v19_probe"
+            return min(cfg.MAX_THROTTLE, cfg.LAUNCH_PEDAL + 0.0007), 0.0
+        if not weak and not self._launch_complete and self._can_boost:
+            return self._launch(measured, dt), 0.0
+        # 在正常弯道留出惯性余量。实际超过目标且滑行不足时才逐渐加刹车。
+        lead = clamp(self._response_lag + 0.05, 0.08, 0.22) if weak else 0.24
+        predicted = v + lead * max(0.0, measured)
+        if error < -0.24 or (self.last_brake > 0 and error < -0.045):
+            if error > -1.8 and self.last_brake <= 0 and self._coast_time < 0.35:
+                self.drive_mode = "round_v19_coast"
+                return 0.0, 0.0
+            self.drive_mode = "round_v19_trim"
+            want = min(1.05, max(0.0, -error))
+            natural = 0.13 + 0.22 * v if weak else 0.27 + 0.023 * v
+            pressure = clamp(
+                (want - natural) / (9.0 if weak else 32.0),
+                0.0,
+                0.065 if weak else 0.016,
+            )
+            if min(a, af) < -1.4:
+                pressure = 0.0
+            return 0.0, min(cfg.MAX_BRAKE, pressure, self.last_brake + 0.055 * dt)
+        if self.last_brake > 0:
+            self.drive_mode = "round_v19_coast"
+            return 0.0, 0.0
+        # 仅经持续低增益响应确认的模型使用常规开度。
+        if weak:
+            self.drive_mode = "round_v19_track"
+            desired = clamp(1.5 * (target - predicted - 0.025), -0.7, 1.0)
+            u = (desired + 0.22 * v + 0.13) / (18.0 + 42.0 * math.exp(-v / 1.6))
+            return clamp(
+                u, 0.0, min(cfg.MAX_THROTTLE, 0.10, self.last_throttle + dt * 0.085)
+            ), 0.0
+
+        # 先在小开度下建立牵引，防止时延期间油门累积。加速度突升时优先卸力。
+        if measured > 1.30 or (v < 0.35 and a > 0.8):
+            self._soft_time = 0.16
+        else:
+            self._soft_time = max(0.0, self._soft_time - dt)
+        if self._soft_time > 0:
+            self.drive_mode = "round_v19_soft"
+            return min(cfg.MAX_THROTTLE, 0.0012), 0.0
+
+        # 连续驱动。随车速逐步放宽允许开度，接近巡航后停止追逐微小速度差。
+        reserve = clamp((v - 1.45) / 1.70, 0.0, 1.0)
+        upper = 0.0040 + reserve * 0.0050
+        if v < 0.8:
+            upper = cfg.LAUNCH_PEDAL
+        near = target - predicted
+        self.drive_mode = "round_v19_cruise" if abs(near) < 0.20 else "round_v19_drive"
+        desired = clamp(1.10 * (near - 0.05), -0.60, 0.72)
+        if 0 <= near < 0.09 and abs(af) < 0.09:
+            desired = 0.0
+        response = max(af, 0.60 * a) if a > 0.20 else af
+        rate = clamp(
+            (0.006 + 0.004 * reserve) * (desired - response),
+            -0.015 - 0.010 * reserve,
+            0.0030 + 0.002 * reserve,
+        )
+        u = clamp(self.last_throttle + rate * dt, 0.00065, upper)
+        if a - af > 0.40 and a > 0.60:
+            u = min(u, max(0.0015, self.last_throttle * 0.65))
+        if near < -0.045:
+            u = min(u, 0.00065)
+        if v > target + 0.14:
+            u = 0.0
+        return min(cfg.MAX_THROTTLE, u), 0.0
+
+
 class Scene13(SceneBase):
+    """环岛进出口提前看弯，缓弯保持速度，避免目标变化触发反复制动。"""
+
     NUMBER = 13
     TITLE = "环岛驶入、驶出"
     KIND = SceneKind.DRIVE
-    SETTINGS = {
-        "LATERAL_ACCEL": 1.5,
-        "CRUISE_SPEED": 8.0,
+    SETTINGS: ClassVar[dict] = {
         "CLEAR_SECONDS": 0.45,
+        "LATERAL_ACCEL": 1.15,
+        "LOOKAHEAD_MIN": 1.80,
+        "LOOKAHEAD_GAIN": 0.38,
+        "STEERING_RATE": 0.12,
+        "LAUNCH_PEDAL": 0.0035,
+        "CRUISE_SPEED": 3.35,
+        "STRAIGHT_SPEED": 3.35,
     }
     CROSSING = True
+    PEDALS = RoundaboutPedals
+    LOG_ALL = True
+
+    @staticmethod
+    def _preview(path, s, cap):
+        # 急弯前留出转向建立距离，缓和收油。大半径环岛保持稳定的巡航目标。
+        near = False
+        for i in range(18):
+            pos = s + i
+            if pos + 1.5 > path.length:
+                break
+            lo = max(0.0, pos - 1.5)
+            hi = pos + 1.5
+            delta = wrap_angle(
+                path.smooth_heading(hi, 1.3) - path.smooth_heading(lo, 1.3)
+            )
+            k = abs(delta) / (hi - lo)
+            if k < 0.065:
+                continue
+            bend = clamp(math.sqrt(0.90 / k), 1.92, 3.35)
+            if k >= 0.16:
+                bend = 1.90
+                near |= i <= 6
+            cap = min(cap, math.sqrt(bend**2 + 2 * 0.23 * max(0.0, i - 4.0)))
+        return cap, near
+
+    def _base_speed(self, msg, path, ego_s, sim_now):
+        fresh = self._base_target is None
+        cap = super()._base_speed(msg, path, ego_s, sim_now)
+        cap, turn = self._preview(path, ego_s, cap)
+        if self._measure_path is not path:
+            cap, other = self._preview(self._measure_path, self._measure_s, cap)
+            turn |= other
+        if fresh:
+            self._exit_after = -math.inf
+            self._plan_speed = cap
+        # 车头转过折点后曲率会突然变小。方向未回正之前不追高目标车速。
+        err = abs(wrap_angle(path.smooth_heading(ego_s + 1.0) - ego_yaw(msg)))
+        if turn or abs(self.pursuit.last_steering) > 0.52 or err > 0.35:
+            self._exit_after = sim_now + 0.65
+        if sim_now < self._exit_after:
+            cap = min(cap, 1.95)
+        dt = self._frame_dt
+        self._plan_speed = clamp(
+            cap, self._plan_speed - 0.45 * dt, self._plan_speed + 0.25 * dt
+        )
+        return min(
+            self._plan_speed, self.cfg.MAX_SPEED, self._speed_cap, self.cfg.RULE_LIMIT
+        )
+
+    def _steer(self, msg, path, ego_s, speed, forward, ego_d, parking):
+        last = self.pursuit.last_steering
+        u = super()._steer(msg, path, ego_s, speed, forward, ego_d, parking)
+        # 仅在进出口急转时提前建立转角，抑制先冲过折点再反打修正。
+        near = path.smooth_heading(ego_s, 1.5)
+        ahead = path.smooth_heading(ego_s + 2.30, 1.5)
+        turn = wrap_angle(ahead - near)
+        error = wrap_angle(ahead - ego_yaw(msg))
+        if forward and abs(turn) > 0.48 and turn * error > 0:
+            weight = clamp((min(abs(error), abs(turn)) - 0.48) / 0.52, 0.0, 1.0)
+            u = min(u, -weight) if turn > 0 else max(u, weight)
+        if self.longitudinal._unload > 0.0:
+            bound = 1.0 - self.longitudinal._unload
+            u = clamp(u, -bound, bound)
+        step = self.cfg.STEERING_RATE * 30.0 * self._frame_dt
+        self.pursuit.last_steering = clamp(u, last - step, last + step)
+        return self.pursuit.last_steering
+
+    def _pedals(self, msg, speed, target, now, forward, waiting):
+        c = self.longitudinal
+        if self._urgent or not forward or target <= 0:
+            return c.command(speed, 0.0, now, straight=False)
+        c._wheel = abs(self.pursuit.last_steering)
+        c._can_boost = (
+            not waiting
+            and not self._urgent
+            and self._path_source in ("trajectory", "route")
+            and target >= 1.5
+            and target >= self._dbg["base"] - 1e-6
+        )
+        u, b = c.command(speed, target, now, straight=True)
+        constrained = (
+            target < self._dbg["base"] - 1e-6 or self._speed_cap < self.cfg.CRUISE_SPEED
+        )
+        if constrained and speed > target:
+            # 路口、障碍物等外部约束优先于正常弯道的舒适性调节。
+            return 0.0, max(b, min(self.cfg.MAX_BRAKE, 0.18 * (speed - target)))
+        return u, b
 
 
 # ================= 第 14 题  左侧车道超车  [s14_pass_left.py] =================
+class PassPedals(BaseLongitudinal):
+    """按实际加速度反馈限速，低速小开度起步，高速段渐增驱动力。"""
+
+    def _reset_straight(self):
+        self._pedal_model = "pass_v20"
+        self._still_time = 0.0
+        self._assist = False
+        self._gentle = 0.0
+        self._age = 0.0
+        self._weak = False
+        self._peak = 0.0
+
+    def _straight_command(self, v, target, dt):
+        self._age += dt
+        a, af = self._accel, self.filtered_accel
+        high = max(a, af)
+        self._peak = max(self._peak, abs(a))
+        err = target - v
+        self._still_time = self._still_time + dt if v < 0.12 and err > 0.5 else 0.0
+        self._assist = self._still_time > 1.0
+        # 持续低增益的车辆使用独立的低响应标定，不能用单帧速度判定。
+        if (
+            self._age < 0.8
+            and self._peak < 0.30
+            and 0.05 < a < 0.17
+            and 0.0034 <= self.last_throttle <= 0.0036
+        ):
+            self._gentle += dt
+            if self._gentle > 0.18 and v > 0.009:
+                self._weak = True
+        elif not self._weak:
+            self._gentle = 0.0
+        if high > 3.25 or af > 2.95:
+            self.drive_mode = "pass_v20_ease"
+            return 0.0, 0.0
+        if err < -0.14 or (self.last_brake > 0 and err < -0.05):
+            self.drive_mode = "pass_v20_trim"
+            pressure = clamp((-err - 0.15) * 0.035, 0.0, 0.046)
+            if min(a, af) < -1.9:
+                pressure = 0.0
+            return 0.0, min(self.cfg.MAX_BRAKE, pressure, self.last_brake + 0.09 * dt)
+        if self.last_brake > 0:
+            return 0.0, 0.0
+        pred = v + 0.20 * max(0.0, high)
+        desired = clamp(1.35 * (target - pred - 0.09), -0.40, 2.85)
+        if self._weak:
+            self.drive_mode = "pass_v20_low"
+            level = (desired + 0.13 + 0.22 * v) / (18 + 42 * math.exp(-v / 1.6))
+            return clamp(
+                level,
+                0.0,
+                min(0.26, self.cfg.MAX_THROTTLE, self.last_throttle + 0.24 * dt),
+            ), 0.0
+        if v < 0.12:
+            self.drive_mode = "pass_v20_launch"
+            level = 0.0035 + clamp(self._still_time - 1.0, 0, 2.5) * 0.00055
+            if high > 1.4:
+                level = 0.0016
+            return min(self.cfg.MAX_THROTTLE, level), 0.0
+        self.drive_mode = "pass_v20_drive"
+        # 由实测加速度控制开度增量。低速防止延迟期间连续叠加油门。
+        factor = 1 + 0.48 * v * v
+        rate = clamp(
+            0.006 * factor * (desired - max(af, 0.75 * a)),
+            -0.022 * factor,
+            0.0038 * factor,
+        )
+        ceiling = min(0.24, 0.0052 + 0.0031 * v * v)
+        u = clamp(self.last_throttle + rate * dt, 0.0, ceiling)
+        if high > 2.75:
+            u = min(u, self.last_throttle * 0.85)
+        if pred > target + 0.03:
+            u = 0.0
+        return min(self.cfg.MAX_THROTTLE, u), 0.0
+
+
 class Scene14(SceneBase):
     NUMBER = 14
     TITLE = "左侧车道超车"
     KIND = SceneKind.OVERTAKE
-    SETTINGS = {
-        "OVERTAKE_OFFSET": 3.3,
-        "OVERTAKE_RAMP": 12.0,
-        "OVERTAKE_TRIGGER": 30.0,
-        "OVERTAKE_SPEED": 8.0,
+    SETTINGS: ClassVar[dict] = {
+        "CRUISE_SPEED": 7.8,
+        "OVERTAKE_SPEED": 7.8,
+        "STRAIGHT_SPEED": 7.8,
+        "LATERAL_ACCEL": 2.45,
+        "STEERING_RATE": 0.09,
+        "LOOKAHEAD_MIN": 1.65,
+        "LOOKAHEAD_GAIN": 0.38,
+        "OVERTAKE_OFFSET": 3.75,
+        "OVERTAKE_RAMP": 18.0,
+        "OVERTAKE_TRIGGER": 36.0,
     }
+    PEDALS = PassPedals
+    LOG_ALL = True
+
+    def _refresh_scene(self, msg):
+        super()._refresh_scene(msg)
+        if self._base_target is None:
+            self._line = None
+            self._done = False
+            self._crossed = False
+            self._tracked = None
+            self._return_s = None
+            self._peer = None
+
+    def _select_path(self, msg):
+        # 本题为平行直道。原参考线有时在检查点前约一米截断，延长切线以避免追踪身后端点。
+        raw = super()._select_path(msg)
+        if self._line is None:
+            _, goal = self._goal(msg)
+            route = self._static_path
+            if route is None or route.is_empty:
+                route = raw
+            if route.is_empty or goal is None:
+                return raw
+            x, y = self._prev_position
+            s, _, _ = route.project(x, y)
+            h = route.smooth_heading(s)
+            dx, dy = goal[0] - x, goal[1] - y
+            along = dx * math.cos(h) + dy * math.sin(h)
+            if (
+                along < 15
+                or abs(dy * math.cos(h) - dx * math.sin(h)) > 1.0
+                or abs(wrap_angle(h - ego_yaw(msg))) > 0.35
+                or route.max_curvature_ahead(s, min(along, 80)) > 0.018
+            ):
+                return raw
+            self._finish = math.hypot(dx, dy)
+            self._line = Path(
+                [
+                    (x, y),
+                    goal,
+                    (
+                        goal[0] + dx * 12 / self._finish,
+                        goal[1] + dy * 12 / self._finish,
+                    ),
+                ]
+            )
+        if raw.is_empty:
+            return raw
+        return self._line
+
+    def _plan(self, start=None, span=None):
+        # 两个变道段的长度独立。左侧直行段一直保留到安全回道条件满足。
+        pts = []
+        n = math.ceil(self._line.length / 0.35)
+        for j in range(n + 1):
+            s = self._line.length * j / n
+            w = smoothstep((s - self._depart) / self._out)
+            if start is not None:
+                w *= 1 - smoothstep((s - start) / span)
+            x, y = self._line.point_at(s)
+            h = self._line.heading_at(s)
+            d = self._overtake_offset * w
+            pts.append((x - d * math.sin(h), y + d * math.cos(h)))
+        return Path(pts)
+
+    def _track(self, msg, rs, now):
+        for ob in msg.obstacles:
+            if is_vehicle(ob) and ob.id == self._peer:
+                dx, d = self._line.nearby(ob.pos_x, ob.pos_y, rs)
+                h = self._line.heading_at(rs)
+                v = ob.vel_x * math.cos(h) + ob.vel_y * math.sin(h)
+                self._tracked = (rs + dx, d, v, now, ob.length or 4.5, ob.width or 1.85)
+                break
+
+    def _safe_return(self, msg, rs, start, span, now):
+        # 预测车身开始横向重合时的纵向间隔，禁止按“丢失目标”直接回道。
+        h = self._line.heading_at(rs)
+        speed = msg.main_vehicle.speed
+        agents = []
+        for ob in msg.obstacles:
+            if ob.type in NON_BLOCKING_TYPES:
+                continue
+            dx, d = self._line.nearby(ob.pos_x, ob.pos_y, rs)
+            v = ob.vel_x * math.cos(h) + ob.vel_y * math.sin(h)
+            vy = ob.vel_y * math.cos(h) - ob.vel_x * math.sin(h)
+            agents.append((rs + dx, d, v, vy, ob.length or 4.5, ob.width or 1.85))
+        last, d, v, stamp, length, width = self._tracked
+        if now > stamp:
+            if now - stamp > 1.2:
+                return False
+            agents.append(
+                (last + max(0.0, v) * (now - stamp), d, v, 0.0, length, width)
+            )
+        for pos, side, vel, vy, length, width in agents:
+            if pos < rs - 50 or pos > rs + span + 35:
+                continue
+            for j in range(21):
+                f = j / 20
+                ds = start - rs + span * f
+                if ds < 0:
+                    continue
+                t = ds / max(speed, 1.0)
+                offset = self._overtake_offset * (1 - smoothstep(f))
+                if (
+                    abs(side + vy * t - offset)
+                    > (width + msg.main_vehicle.width) / 2 + 0.55
+                ):
+                    continue
+                if abs(vel) < 0.25 and abs(vy) < 0.15 and pos <= rs:
+                    # 车尾转出时，按本车与静止车辆的定向矩形计算分离余量。
+                    slope = -6 * f * (1 - f) * self._overtake_offset / span
+                    cs = 1 / math.sqrt(1 + slope * slope)
+                    sn = cs * slope
+                    dx, dy = pos - rs - ds, side - offset
+                    half = msg.main_vehicle.length / 2
+                    lateral = msg.main_vehicle.width / 2
+                    clearance = max(
+                        abs(dx) - length / 2 - half * cs - lateral * abs(sn),
+                        abs(dy) - width / 2 - half * abs(sn) - lateral * cs,
+                        abs(dx * cs + dy * sn)
+                        - half
+                        - length / 2 * cs
+                        - width / 2 * abs(sn),
+                        abs(dy * cs - dx * sn)
+                        - lateral
+                        - width / 2 * cs
+                        - length / 2 * abs(sn),
+                    )
+                    if clearance < 0.30:
+                        return False
+                    continue
+                gap = pos + vel * t - (rs + ds)
+                if (
+                    -(length + msg.main_vehicle.length) / 2 - 0.45
+                    < gap
+                    < max(7.0, 1.3 * speed)
+                ):
+                    return False
+        return True
+
+    def _overtake_path(self, msg, path, ego_s, x, y, sim_now):
+        if self._line is None:
+            return super()._overtake_path(msg, path, ego_s, x, y, sim_now)
+        route = self._line
+        rs, rd, _ = route.project(x, y)
+        remaining = self._finish - rs
+        same = (route, rs, rd, False)
+        if self._done:
+            return same
+        if not self._overtake_active:
+            leads = find_leads(msg, route, rs, self.cfg)
+            if not leads or leads[0].ds > self.cfg.OVERTAKE_TRIGGER:
+                return same
+            lead = leads[0]
+            lane = self._lane_at(x, y, route.heading_at(rs))
+            shift = clamp(lane.width, 3.0, 4.1) if lane else self.cfg.OVERTAKE_OFFSET
+            if (
+                lead.speed >= self.cfg.OVERTAKE_SPEED - 0.7
+                or lead.gap < 7.0
+                or remaining < 26.0
+                or not self._permitted(lane, 1)
+                or not self._free_gap(msg, route, rs, shift)
+            ):
+                self._overtake_waiting = True
+                return same
+            self._overtake_active = True
+            self._overtake_waiting = False
+            self._overtake_offset = shift
+            self._depart = rs
+            self._out = clamp(lead.ds - 5.0, 10.0, self.cfg.OVERTAKE_RAMP)
+            self._peer = lead.obstacle.id
+            self._overtake_plan = self._plan()
+        self._track(msg, rs, sim_now)
+        self._overtake_speed_cap = self.cfg.OVERTAKE_SPEED
+        if self._return_s is None:
+            pos, side, vel, stamp, length, width = self._tracked
+            pos += max(0.0, vel) * (sim_now - stamp)
+            gap = rs - pos
+            # 还未超越且余程较短时提前减速，为短距离回道留余量。
+            if remaining < 30 and (gap < 3.0 or remaining < 15):
+                self._overtake_speed_cap = min(
+                    self._overtake_speed_cap,
+                    math.sqrt(2.25**2 + 1.3 * max(0.0, remaining - 10.0)),
+                )
+            if rs > self._depart + self._out and gap > 0 and abs(side) < 1.55:
+                lane = self._lane_at(x, y, route.heading_at(rs))
+                stationary = abs(vel) < 0.25
+                tight = remaining < 13.0
+                span = clamp(remaining - 1.6, 6.15, 18.0)
+                start = max(rs, pos + (0.55 if stationary else 3.2))
+                if (
+                    start - rs < 2.1
+                    and start + span <= self._finish + 2.6
+                    and (not tight or stationary)
+                    and self._permitted(lane, -1)
+                    and self._safe_return(msg, rs, start, span, sim_now)
+                ):
+                    self._return_s = start
+                    self._overtake_return = start
+                    self._back = span
+                    self._overtake_plan = self._plan(start, span)
+            if self._return_s is None and remaining < 5.5:
+                self._overtake_speed_cap = min(
+                    self._overtake_speed_cap, math.sqrt(1.8 * max(0.0, remaining - 1.0))
+                )
+        if self._return_s is not None:
+            if self._back < 13:
+                self._overtake_speed_cap = min(self._overtake_speed_cap, 2.3)
+            if rs >= self._return_s + self._back - 0.8 and abs(rd) < 0.55:
+                self._overtake_active = False
+                self._done = True
+                return same
+        plan = self._overtake_plan
+        s, d, _ = plan.project(x, y)
+        return plan, s, d, True
+
+    def _blinkers(self, path, ego_s, forward):
+        if self._overtake_active and self._line is not None:
+            if self._return_s is not None:
+                return False, True
+            s, _, _ = self._line.project(*self._prev_position)
+            return s < self._depart + self._out, False
+        return False, False
+
+    def _base_speed(self, msg, path, ego_s, sim_now):
+        cap = super()._base_speed(msg, path, ego_s, sim_now)
+        if self._line is not None:
+            rs, _, _ = self._line.project(*self._prev_position)
+            # 短距离回道后保持匀速通过检查点，不再突然追高巡航车速。
+            if (
+                self._return_s is not None
+                and self._back < 13
+                and rs > self._finish - 7.0
+            ):
+                cap = min(cap, 2.30)
+            if rs >= self._finish:
+                self._crossed = True
+                cap = 0.0
+        return cap
+
+    def _pedals(self, msg, speed, target, now, forward, waiting):
+        c = self.longitudinal
+        if (
+            self._crossed
+            and not waiting
+            and not self._urgent
+            and forward
+            and speed > 0.1
+        ):
+            c.command(speed, 0.0, now, straight=False)
+            c.drive_mode = "pass_v20_finish"
+            return 0.0, min(self.cfg.MAX_BRAKE, 0.038, 0.04 * speed)
+        if self._urgent or not forward or target <= 0:
+            return c.command(speed, 0.0, now, straight=False)
+        u, b = c.command(speed, target, now, straight=True)
+        if waiting and speed > target:
+            return 0.0, max(b, min(self.cfg.MAX_BRAKE, 0.15 * (speed - target)))
+        return u, b
+
+    def _steer(self, msg, path, ego_s, speed, forward, ego_d, parking):
+        last = self.pursuit.last_steering
+        u = super()._steer(msg, path, ego_s, speed, forward, ego_d, parking)
+        if self._line is not None:
+            rs, d, _ = self._line.project(*self._prev_position)
+            left = self._finish - rs
+            # 车身已回到原车道时提前消除航向误差。越过终点后不追逐后方的参考点。
+            if left < 1.95 and abs(d) < 1.1 and self._return_s is not None:
+                err = wrap_angle(ego_yaw(msg) - self._line.heading_at(rs))
+                align = clamp(2.2 * err + 0.40 * d, -0.88, 0.88)
+                blend = clamp((1.95 - left) / 1.2, 0.0, 1.0)
+                u = u * (1.0 - blend) + align * blend
+            if left < -3.0 or (left <= 0 and abs(d) > 1.2):
+                u = 0.0
+        step = self.cfg.STEERING_RATE * 30 * self._frame_dt
+        self.pursuit.last_steering = clamp(u, last - step, last + step)
+        return self.pursuit.last_steering
 
 
 # ================= 第 15 题  复杂路况超车  [s15_pass_complex.py] =================
+class ComplexPedals(BaseLongitudinal):
+    """按实际加速度反馈限速，低速小开度起步，高速段渐增驱动力。"""
+
+    def _reset_straight(self):
+        self._pedal_model = "complex_v22"
+        self._still_time = 0.0
+        self._assist = False
+        self._gentle = 0.0
+        self._age = 0.0
+        self._weak = False
+        self._peak = 0.0
+        self._relax = 0.0
+
+    def _straight_command(self, v, target, dt):
+        self._age += dt
+        a, af = self._accel, self.filtered_accel
+        high = max(a, af)
+        self._peak = max(self._peak, abs(a))
+        err = target - v
+        self._still_time = self._still_time + dt if v < 0.12 and err > 0.5 else 0.0
+        self._assist = self._still_time > 1.0
+        # 持续低增益的车辆使用独立的低响应标定，不能用单帧速度判定。
+        if (
+            self._age < 0.8
+            and self._peak < 0.30
+            and 0.012 < a < 0.12
+            and 0.00255 <= self.last_throttle <= 0.00265
+        ):
+            self._gentle += dt
+            if self._gentle > 0.32 and v > 0.009:
+                self._weak = True
+        elif not self._weak:
+            self._gentle = 0.0
+        if high > 2.65 or af > 2.10:
+            self._weak = False
+            self.drive_mode = "complex_v22_ease"
+            return 0.0, 0.0
+        if err < -0.14 or (self.last_brake > 0 and err < -0.05):
+            self.drive_mode = "complex_v22_trim"
+            pressure = clamp((-err - 0.15) * 0.035, 0.0, 0.046)
+            if min(a, af) < -1.9:
+                pressure = 0.0
+            return 0.0, min(self.cfg.MAX_BRAKE, pressure, self.last_brake + 0.09 * dt)
+        if self.last_brake > 0:
+            return 0.0, 0.0
+        pred = v + 0.26 * max(0.0, high)
+        desired = clamp(1.35 * (target - pred - 0.09), -0.40, 0.85)
+        if self._weak:
+            self.drive_mode = "complex_v22_low"
+            level = (desired + 0.13 + 0.22 * v) / (18 + 42 * math.exp(-v / 1.6))
+            return clamp(
+                level,
+                0.0,
+                min(0.26, self.cfg.MAX_THROTTLE, self.last_throttle + 0.24 * dt),
+            ), 0.0
+        if v < 0.12:
+            self.drive_mode = "complex_v22_launch"
+            level = (
+                self.cfg.LAUNCH_PEDAL + clamp(self._still_time - 1.0, 0, 4.0) * 0.00032
+            )
+            if high > 0.75:
+                level = 0.0016
+            return min(self.cfg.MAX_THROTTLE, level), 0.0
+        self.drive_mode = "complex_v22_drive"
+        # 由实测加速度控制开度增量。低速防止延迟期间连续叠加油门。
+        blend = clamp((v - 1.25) / 1.9, 0, 1)
+        rate = clamp(
+            (0.0045 + 0.005 * blend) * (desired - max(af, 0.70 * a)),
+            -0.012 - 0.009 * blend,
+            0.00145 + 0.003 * blend,
+        )
+        ceiling = 0.00325 + 0.006 * blend
+        u = clamp(self.last_throttle + rate * dt, 0.0, ceiling)
+        # 在速度刚开始突升时提前卸力，给执行器约 0.15 秒响应时间。
+        if high > 1.35 or (a > 0.80 and a - af > 0.42):
+            self._relax = 0.15
+        self._relax = max(0.0, self._relax - dt)
+        if self._relax > 0:
+            u = min(u, 0.0013)
+        if pred > target + 0.03:
+            u = 0.0
+        return min(self.cfg.MAX_THROTTLE, u), 0.0
+
+
 class Scene15(SceneBase):
     NUMBER = 15
     TITLE = "复杂路况超车"
     KIND = SceneKind.OVERTAKE
-    SETTINGS = {
-        "OVERTAKE_OFFSET": 3.3,
-        "OVERTAKE_TRIGGER": 30.0,
-        "OVERTAKE_RAMP": 12.0,
-        "OVERTAKE_SPEED": 8.0,
+    SETTINGS: ClassVar[dict] = {
+        "LAUNCH_PEDAL": 0.0026,
+        "CRUISE_SPEED": 3.95,
+        "OVERTAKE_SPEED": 3.95,
+        "STRAIGHT_SPEED": 3.95,
+        "LATERAL_ACCEL": 1.6,
+        "STEERING_RATE": 0.055,
+        "LOOKAHEAD_MIN": 1.65,
+        "LOOKAHEAD_GAIN": 0.38,
+        "OVERTAKE_OFFSET": 3.5,
+        "OVERTAKE_RAMP": 16.0,
+        "OVERTAKE_TRIGGER": 36.0,
         "STATIC_OBSTACLE_RANGE": 30.0,
     }
+    PEDALS = ComplexPedals
+    LOG_ALL = True
+
+    def _refresh_scene(self, msg):
+        super()._refresh_scene(msg)
+        if self._base_target is None:
+            self._line = None
+            self._crossed = False
+            self._dest = self._direction = 0
+            self._peers = {}
+            self._fixed = []
+            self._motion = None
+            self._vector_accel = None
+            self._width = self.cfg.OVERTAKE_OFFSET
+
+    def _select_path(self, msg):
+        # 本题为平行直道。原参考线有时在检查点前约一米截断，延长切线以避免追踪身后端点。
+        raw = super()._select_path(msg)
+        if self._line is None:
+            _, goal = self._goal(msg)
+            route = self._static_path
+            if route is None or route.is_empty:
+                route = raw
+            if route.is_empty or goal is None:
+                return raw
+            x, y = self._prev_position
+            s, _, _ = route.project(x, y)
+            h = route.smooth_heading(s)
+            dx, dy = goal[0] - x, goal[1] - y
+            along = dx * math.cos(h) + dy * math.sin(h)
+            if (
+                along < 15
+                or abs(dy * math.cos(h) - dx * math.sin(h)) > 1.0
+                or abs(wrap_angle(h - ego_yaw(msg))) > 0.35
+                or route.max_curvature_ahead(s, min(along, 80)) > 0.018
+            ):
+                return raw
+            self._finish = math.hypot(dx, dy)
+            self._line = Path(
+                [
+                    (x, y),
+                    goal,
+                    (
+                        goal[0] + dx * 12 / self._finish,
+                        goal[1] + dy * 12 / self._finish,
+                    ),
+                ]
+            )
+
+            lane = self._lane_at(x, y, h)
+            if lane:
+                self._width = clamp(lane.width, 3.0, 4.1)
+        # 第二次向左时静态路线离本车约两条车道，超出通用路径的选取范围。
+        if raw.is_empty or self._path_source == "recent":
+            x, y = self._prev_position
+            rs, rd, _ = self._line.project(x, y)
+            if (
+                not self._overtake_active
+                or not (-1.0 < rd < 2 * self._width + 1.0)
+                or abs(wrap_angle(ego_yaw(msg) - self._line.heading_at(rs))) > 0.65
+            ):
+                return raw
+            self._path_source = "overtake_line"
+        return self._line
+
+    def _observe_stops(self, msg, now):
+        # 同号车辆按位置分开。只有持续静止、没有横移的车辆才进入静态候选。
+        recent = [item for item in self._fixed if 0 <= now - item[3] <= 0.30]
+        for ob in msg.obstacles:
+            if not is_vehicle(ob):
+                continue
+            point = (ob.pos_x, ob.pos_y)
+            match = next(
+                (item for item in recent if math.dist(item[:2], point) < 0.22), None
+            )
+            if match is not None:
+                recent.remove(match)
+            if math.hypot(ob.vel_x, ob.vel_y) < 0.10:
+                recent.append((*match[:3], now) if match else (*point, now, now))
+        self._fixed = recent
+
+    def _beside_parked(self, msg, ob, path, ego_s):
+        if math.hypot(ob.vel_x, ob.vel_y) >= 0.10:
+            return False
+        now = msg.scene_status.used_time
+        if not any(
+            last == now
+            and now - start >= 1.2
+            and math.hypot(ob.pos_x - x, ob.pos_y - y) < 0.22
+            for x, y, start, last in self._fixed
+        ):
+            return False
+        _, d = path.nearby(ob.pos_x, ob.pos_y, ego_s)
+        # 计划路线与对方车身之间须有额外余量。实际跟车及紧急制动始终生效。
+        return abs(d) > 0.5 * (msg.main_vehicle.width + (ob.width or 1.85)) + 0.65
+
+    def _traffic(self, msg, rs):
+        # 使用统一的道路坐标系，避免本车转向后把相邻车投到同一条车道。
+        h = self._line.heading_at(rs)
+        for ob in msg.obstacles:
+            if not is_vehicle(ob):
+                continue
+            ds, d = self._line.nearby(ob.pos_x, ob.pos_y, rs, back=55, ahead=65)
+            ix = round(d / self._width)
+            if ix not in (0, 1, 2) or abs(d - ix * self._width) > 1.55:
+                continue
+            speed = ob.vel_x * math.cos(h) + ob.vel_y * math.sin(h)
+            yield ix, ds, speed, ob.length or 4.5, ob
+
+    def _can_shift(self, msg, rs, side, span):
+        h = self._line.heading_at(rs)
+        to = self._dest + side
+        if not 0 <= to <= 2:
+            return False
+        for delta in (0, span / 2, span):
+            x, y = self._line.point_at(rs + delta)
+
+            def at(i):
+                d = i * self._width
+                return self._lane_at(x - d * math.sin(h), y + d * math.cos(h), h)
+
+            src, dst = at(self._dest), at(to)
+            if not self._permitted(src, side) or not self._permitted(dst, -side):
+                return False
+            # 未提供车道信息时只允许常规的一次左移，不猜测存在第三条车道。
+            if to == 2 and (
+                not src
+                or not src.left_border
+                or src.left_border.type != LineType.DASH_LINE
+                or not dst
+            ):
+                return False
+        return self._free_gap(
+            msg,
+            self._line,
+            rs,
+            to * self._width,
+            clamp(span / max(2, msg.main_vehicle.speed), 3.0, 5.0),
+        )
+
+    def _shift(self, rs, rd, side, span):
+        self._dest += side
+        self._direction = side
+        self._overtake_active = True
+        self._overtake_waiting = False
+        self._end_shift = rs + span
+        self._shift_span = span
+        self._overtake_return = rs if side < 0 else None
+        pts = []
+        h = self._line.heading_at(rs)
+        n = math.ceil(self._line.length / 0.35)
+        for j in range(n + 1):
+            s = self._line.length * j / n
+            x, y = self._line.point_at(s)
+            d = rd + (self._dest * self._width - rd) * smoothstep((s - rs) / span)
+            pts.append((x - d * math.sin(h), y + d * math.cos(h)))
+        self._overtake_plan = Path(pts)
+
+    def _overtake_path(self, msg, path, ego_s, x, y, sim_now):
+        if self._line is None:
+            return super()._overtake_path(msg, path, ego_s, x, y, sim_now)
+        rs, rd, _ = self._line.project(x, y)
+        remain = self._finish - rs
+        cfg = self.cfg
+        self._overtake_waiting = False
+        self._overtake_speed_cap = cfg.OVERTAKE_SPEED
+        if (
+            self._direction
+            and rs >= self._end_shift
+            and abs(rd - self._dest * self._width) < 0.45
+        ):
+            self._direction = 0
+            if self._dest == 0:
+                self._overtake_active = False
+                self._overtake_return = None
+                self._peers.clear()
+
+        self._observe_stops(msg, sim_now)
+        traffic = list(self._traffic(msg, rs))
+        # SDK 中不同车可能同号。每条已离开的车道单独跟踪，按预测位置关联。
+        # 目标短时不可见时沿最后速度外推，不把丢帧当作已经超过。
+        for i, (pos, v, stamp, length) in list(self._peers.items()):
+            expected = pos + v * (sim_now - stamp)
+            candidates = [
+                (abs(rs + ds - expected), rs + ds, max(0, spd), size)
+                for lane, ds, spd, size, _ in traffic
+                if lane == i
+            ]
+            if candidates:
+                err, p, speed, size = min(candidates)
+                if err < 3 + min(3, sim_now - stamp):
+                    self._peers[i] = (p, speed, sim_now, size)
+                    expected, length = p, size
+            if rs - expected > 0.5 * (msg.main_vehicle.length + length) + 3.0:
+                del self._peers[i]
+
+        # 不向仍有近距离慢车的右侧车道提前并回，避免来回换道。
+        pending = any(
+            i < self._dest
+            and 0 < ds < cfg.OVERTAKE_TRIGGER
+            and -0.3 <= v < cfg.OVERTAKE_SPEED - 0.3
+            for i, ds, v, _, _ in traffic
+        )
+        if not self._direction and not self._crossed:
+            leads = sorted(
+                (ds, v, size)
+                for i, ds, v, size, _ in traffic
+                if i == self._dest
+                and 0 < ds <= cfg.OVERTAKE_TRIGGER
+                and -0.3 <= v < cfg.OVERTAKE_SPEED - 0.3
+            )
+            if leads and self._dest < 2:
+                ds, v, size = leads[0]
+                span = clamp(ds - 5, 10.0, cfg.OVERTAKE_RAMP)
+                # 前方余量充足时先直线建立牵引，再驶入第一段变道曲线。
+                straight = (
+                    min(4.5, max(0.0, ds - span - 5.0))
+                    if self._dest == 0 and msg.main_vehicle.speed < 1.2
+                    else 0.0
+                )
+                if (
+                    ds > 10
+                    and remain > straight + span + 12 * (self._dest + 1)
+                    and self._can_shift(msg, rs, 1, straight + span)
+                ):
+                    self._peers[self._dest] = (rs + ds, max(0, v), sim_now, size)
+                    self._shift(rs + straight, rd, 1, span)
+                else:
+                    self._overtake_waiting = True
+            elif self._dest and not self._peers and not pending:
+                span = clamp((remain - 2) / self._dest, 10.0, cfg.OVERTAKE_RAMP)
+                # 前方静止车较近时缩短回道曲线，避免车尾在完成横移前接近它。
+                if leads and abs(leads[0][1]) < 0.1:
+                    span = min(span, max(10.0, leads[0][0] - 4.5))
+                if remain >= span and self._can_shift(msg, rs, -1, span):
+                    self._shift(rs, rd, -1, span)
+                else:
+                    self._overtake_waiting = True
+
+        if not self._overtake_active:
+            return self._line, rs, rd, False
+        if self._dest and self._direction >= 0 and remain < 12:
+            self._overtake_speed_cap = min(
+                self._overtake_speed_cap, math.sqrt(2.4 * max(0, remain - 1.0))
+            )
+        if self._direction and self._shift_span < 14:
+            self._overtake_speed_cap = min(
+                self._overtake_speed_cap, 0.22 * self._shift_span
+            )
+        plan = self._overtake_plan
+        s, d, _ = plan.project(x, y)
+        return plan, s, d, True
+
+    def _follow_constraint(
+        self, msg, path, ego_s, speed, target, goal_remaining=None, ignore_static=False
+    ):
+        target, waiting = super()._follow_constraint(
+            msg, path, ego_s, speed, target, goal_remaining, ignore_static
+        )
+        if self._line is not None:
+            rs, rd, _ = self._line.project(*self._prev_position)
+            # 左侧慢车还在本车前方时，在低速车道内保持纵向余量。
+            # 变道途中以实际车身横向位置判断，避免提前释放限速。
+            for lane, ds, v, length, ob in self._traffic(msg, rs):
+                if (
+                    lane * self._width - rd < self._width * 0.5
+                    or not 0 <= ds < 24
+                    or v < -0.3
+                    or self._beside_parked(msg, ob, path, ego_s)
+                ):
+                    continue
+                clearance = ds - 0.5 * (length + msg.main_vehicle.length) - 2.0
+                cap = max(0.0, v + 0.55 * clearance)
+                if cap < target:
+                    target = cap
+                    waiting = True
+        return target, waiting
+
+    def _blinkers(self, path, ego_s, forward):
+        if self._line is None:
+            return super()._blinkers(path, ego_s, forward)
+        return self._direction > 0, self._direction < 0
+
+    def _base_speed(self, msg, path, ego_s, sim_now):
+        cap = super()._base_speed(msg, path, ego_s, sim_now)
+        if self._line is not None and ego_s >= self._finish:
+            self._crossed = True
+            return 0.0
+        return cap
+
+    def _pedals(self, msg, speed, target, now, forward, waiting):
+        c = self.longitudinal
+        # SDK 不提供评分器的瞬时加速度。补充 GNSS 平面速度矢量差分，避免纯车速遗漏横向变化。
+        vx = getattr(msg.pose_gnss, "vel_x", None)
+        vy = getattr(msg.pose_gnss, "vel_y", None)
+        self._vector_accel = None
+        if (
+            isinstance(vx, (int, float))
+            and isinstance(vy, (int, float))
+            and math.isfinite(math.hypot(vx, vy))
+        ):
+            if self._motion:
+                t, x, y = self._motion
+                if 0.008 <= now - t <= 0.20:
+                    self._vector_accel = math.hypot(vx - x, vy - y) / (now - t)
+            self._motion = (now, vx, vy)
+        else:
+            self._motion = None
+        if (
+            self._crossed
+            and not waiting
+            and not self._urgent
+            and forward
+            and speed > 0.1
+        ):
+            c.command(speed, 0.0, now, straight=False)
+            c.drive_mode = "complex_v22_finish"
+            return 0.0, min(self.cfg.MAX_BRAKE, 0.038, 0.04 * speed)
+        if self._urgent or not forward or target <= 0:
+            return c.command(speed, 0.0, now, straight=False)
+        u, b = c.command(speed, target, now, straight=True)
+        if self._vector_accel is not None and self._vector_accel > 2.6 and u > 0:
+            c.drive_mode = "complex_v22_vector_ease"
+            u = min(u, 0.0012)
+        if waiting and speed > target:
+            return 0.0, max(b, min(self.cfg.MAX_BRAKE, 0.055, 0.045 * (speed - target)))
+        return u, b
+
+    def _steer(self, msg, path, ego_s, speed, forward, ego_d, parking):
+        if not self._crossed:
+            return super()._steer(msg, path, ego_s, speed, forward, ego_d, parking)
+        step = self.cfg.STEERING_RATE * 30 * self._frame_dt
+        last = self.pursuit.last_steering
+        self.pursuit.last_steering = clamp(0.0, last - step, last + step)
+        return self.pursuit.last_steering
 
 
 # ================= 第 16 题  上下坡驻车  [s16_hill_stop.py] =================
+class HillPedals(BaseLongitudinal):
+    def _reset_straight(self):
+        self._pedal_model = "hill_v24"
+        self._still_time = 0.0
+        self._assist = False
+        self._launch = True
+        self._launch_level = self.cfg.LAUNCH_PEDAL
+        self._rolling_time = 0.0
+        self.settle = 0.0
+
+    def reset(self):
+        super().reset()
+        self.remaining = None
+        self.grade = 0.0
+        self.backwards = False
+        self.restricted = False
+        self.stopping = False
+        self.brake_time = 0.0
+        self.creep = False
+        self.pause = 0.0
+        self._gain = 850.0
+
+    def decel(self):
+        # 上坡可利用自然减速，避免过早制动又补大油门。下坡提前准备制动力。
+        return clamp(self.grade + 0.70, 1.05, 3.18)
+
+    def delay(self):
+        return self.cfg.STOP_DELAY - 0.029 * clamp(self.grade / 1.5, 0.0, 1.0)
+
+    def _start(self, v, high, dt):
+        # 静止时缓慢试探，车身微动后继续维持牵引，避免只走几厘米又停。
+        self._still_time += dt
+        self._assist = self._still_time > 0.55
+        self.drive_mode = "hill_v24_assist" if self._assist else "hill_v24_launch"
+        if high > 2.45 or self.filtered_accel > 1.90:
+            self._launch_level = min(self._launch_level, 0.0023)
+            self.drive_mode = "hill_v24_ease"
+            return 0.0, 0.0
+        if high > 1.35:
+            self._launch_level = min(self._launch_level, 0.0026)
+        elif self._assist:
+            change = clamp(
+                0.0019 * (0.83 - max(self.filtered_accel, 0.65 * high)), -0.004, 0.00062
+            )
+            # 长延迟下不能在动力尚未接合时持续累加。确认微动后再平缓补偿。
+            ceiling = 0.00405
+            if v > 0.045 or self._still_time > 3.35:
+                ceiling = 0.0052
+                if v < 0.3 and high < 0.4:
+                    change = max(change, 0.00092)
+            self._launch_level = clamp(
+                self._launch_level + dt * change,
+                0.0021,
+                max(ceiling, self._launch_level),
+            )
+        u = self._launch_level
+        if self._last_speed is not None:
+            u = min(u, self.last_throttle + 0.0045 * dt)
+        return u, 0.0
+
+    def _drive(self, v, target, dt):
+        a, af = self._accel, self.filtered_accel
+        high = max(a, af)
+        # 仅在有充足行驶空间、没有让行或制动约束时使用起步辅助。
+        clear = (
+            not self.restricted
+            and self.remaining > 3.0
+            and target >= 1.5
+            and self.grade >= -0.35
+            and self.last_brake <= 0
+            and not self.backwards
+        )
+        if not clear or v >= 1.70:
+            self._launch = False
+        elif self._launch:
+            self._rolling_time = self._rolling_time + dt if v >= 1.15 else 0.0
+            if self._rolling_time >= 0.32:
+                self._launch = False
+        elif v < 0.28:
+            self._launch = True
+            self._rolling_time = 0.0
+            self._launch_level = self.cfg.LAUNCH_PEDAL
+        if self._launch:
+            return self._start(v, high, dt)
+        self._still_time = 0.0
+        self._assist = False
+        if high > 2.55 or af > 2.15:
+            self.drive_mode = "hill_v24_ease"
+            return 0.0, 0.0
+        if self.backwards and not self.restricted:
+            self.drive_mode = "hill_v24_assist"
+            return clamp(self.last_throttle + 0.005 * dt, 0.0026, 0.009), 0.0
+        self.drive_mode = "hill_v24_drive"
+        prediction = v + 0.23 * max(0.0, high)
+        want = clamp(1.3 * (target - prediction - 0.07), -1.15, 0.88)
+        # 下坡速度上升时跟踪所需减速度，不等到超过巡航速度才突然踩刹车。
+        if self.last_brake > 0 or (
+            self.last_throttle < 0.0004
+            and (v > target + 0.10 or (self.grade < -0.45 and want < 0.25))
+        ):
+            force = clamp(
+                self.last_brake + dt * 0.063 * (0.8 * a + 0.2 * af - want), 0.0, 0.23
+            )
+            if a < -2.8:
+                force = min(force, self.last_brake * 0.7)
+            if force > 0.0001 or v >= target - 0.18 or self.grade < -0.5:
+                self.drive_mode = "hill_v24_descent"
+                return 0.0, force
+        if high > 1.35 or (a > 0.80 and a - af > 0.45):
+            self.settle = 0.15
+        self.settle = max(0.0, self.settle - dt)
+        blend = clamp((v - 1.1) / 1.8, 0.0, 1.0)
+        rate = clamp(
+            (0.005 + 0.010 * blend) * (want - max(af, 0.7 * a)),
+            -0.014 - 0.02 * blend,
+            0.0016 + 0.008 * blend,
+        )
+        # 持续爬坡时，按测得的坡度和车速放宽牵引上限。
+        load = max(0.0, self.grade)
+        ceiling = 0.0035 + 0.007 * blend + load * (0.002 + 0.007 * blend)
+        # 平顺交接，避免切换巡航时把刚建立的牵引强行降到起步临界值以下。
+        if clear and v < 1.9:
+            ceiling = max(ceiling, min(0.0052, self._launch_level))
+        u = clamp(self.last_throttle + rate * dt, 0.0, ceiling)
+        if self.settle > 0:
+            u = min(u, 0.0013)
+        if prediction > target + 0.08 or (
+            self.grade < -0.45 and prediction > target - 0.25
+        ):
+            u = 0.0
+        return u, 0.0
+
+    def _stop(self, v, d, dt):
+        self.drive_mode = "hill_v24_brake"
+        self.brake_time += dt
+        delay = max(0.0, self.delay() - self.brake_time)
+        margin = max(0.02, d - self.cfg.STOP_AIM - v * delay)
+        needed = clamp(v * v / (2 * margin), 0.0, 3.15)
+        if d <= self.cfg.STOP_AIM:
+            needed = max(needed, 1.1)
+        # 以实测减速度修正刹车，坡上已自然减速时不重复加压。
+        a, af = self._accel, self.filtered_accel
+        err = needed + 0.65 * a + 0.35 * af
+        if self.grade > 0.4 and self.brake_time < 0.15:
+            err = min(err, needed - self.grade - 0.24)
+        rate = clamp((0.068 if self.grade < -0.35 else 0.11) * err, -0.36, 0.27)
+        b = clamp(self.last_brake + rate * dt, 0.0, 0.26)
+        if self.grade > 0.45:
+            b = min(b, max(0.022, (3.9 - self.grade) / 55))
+        if a < -3.25:
+            b = min(b, self.last_brake * 0.42)
+        if (
+            self.grade > 0.35
+            and d > self.cfg.STOP_CAPTURE
+            and (
+                self.backwards
+                or (v < 0.60 and v * v < 1.6 * (self.grade + 0.20) * (d - 0.10))
+            )
+        ):
+            self.creep = True
+            self.stopping = False
+            return self._creep(v, d, dt)
+        if v < 0.05 and d > self.cfg.STOP_CAPTURE:
+            self.pause += dt
+        else:
+            self.pause = 0.0
+        if self.pause >= 0.32 or self.backwards:
+            self.creep = True
+            self.stopping = False
+            self.pause = 0.0
+            return 0.0, 0.0
+        return 0.0, b
+
+    def _creep(self, v, d, dt):
+        self.drive_mode = "hill_v24_creep"
+        crawl = clamp(0.85 * (d - 0.09), 0.12, 0.40)
+        if self.grade < -0.35:
+            # 下坡停早只减小制动，让重力恢复前进，避免重新给油。
+            return 0.0, clamp(
+                self.last_brake + dt * 0.065 * (self._accel + 1.3 * (v - crawl)),
+                0.0,
+                0.22,
+            )
+        if self.grade > 0.35:
+            signed = -v if self.backwards else v
+            correction = clamp(2.1 * (crawl - signed), -0.65, 1.1)
+            u = (self.grade + 0.28 + correction) * (1.0 + 0.55 * v * v) / self._gain
+            if self._accel > 1.25 and not self.backwards:
+                u *= 0.55
+            return clamp(u, 0.0, 0.009), 0.0
+        u = clamp(
+            self.last_throttle
+            + dt
+            * clamp(0.010 * (crawl - v) - 0.003 * self.filtered_accel, -0.008, 0.002),
+            0.0,
+            0.004,
+        )
+        if self._accel > 0.65 or v > crawl:
+            u = 0.0
+        return u, 0.0
+
+    def _straight_command(self, v, target, dt):
+        d = self.remaining
+        if (
+            self.last_throttle > 0.001
+            and abs(self.filtered_accel) < 0.15
+            and v > 1.4
+            and not self.stopping
+        ):
+            scale = (
+                (self.grade + 0.27 + 0.023 * v)
+                * (1.0 + 0.55 * v * v)
+                / self.last_throttle
+            )
+            self._gain += min(dt * 2.0, 1.0) * (
+                clamp(scale, 400.0, 1350.0) - self._gain
+            )
+        if self.restricted and v > target:
+            self.drive_mode = "hill_v24_yield"
+            return 0.0, min(self.cfg.MAX_BRAKE, 0.12 * (v - target))
+        # 接近停车点只切换一次到制动。只有确实停早或发生溜车才允许低速修正。
+        if not self.stopping and (
+            d <= self.cfg.STOP_CAPTURE
+            or (
+                (not self.creep or v > 0.45)
+                and v >= 0.12
+                and v
+                >= stopping_speed(d - self.cfg.STOP_AIM, self.decel(), self.delay())
+            )
+        ):
+            self.stopping = True
+            self.brake_time = 0.0
+        if self.stopping:
+            u, b = self._stop(v, d, dt)
+        elif self.creep:
+            u, b = self._creep(v, d, dt)
+        else:
+            u, b = self._drive(v, target, dt)
+        return min(self.cfg.MAX_THROTTLE, u), min(self.cfg.MAX_BRAKE, b)
+
+
 class Scene16(SceneBase):
     NUMBER = 16
     TITLE = "上下坡驻车"
     KIND = SceneKind.STOP
-    SETTINGS = {
-        "GOAL_DECEL": 3.0,
-        "STOP_TOLERANCE": 0.11,
+    SETTINGS: ClassVar[dict] = {
+        "CRUISE_SPEED": 3.35,
+        "STRAIGHT_SPEED": 3.35,
+        "LAUNCH_PEDAL": 0.0038,
+        "STOP_AIM": 0.070,
+        "STOP_CAPTURE": 0.16,
+        "STOP_DELAY": 0.15,
         "HOLD_SECONDS": 5.2,
     }
+    PEDALS = HillPedals
+    LOG_ALL = True
+
+    def _refresh_scene(self, msg):
+        super()._refresh_scene(msg)
+        if self._base_target is None:
+            self._hill_grade = 0.0
+            self._hill_last = None
+            self._previous_v = 0.0
+            self._hill_back = False
+
+    def _steer(self, msg, path, ego_s, speed, forward, ego_d, parking):
+        # 本题为直坡，短轨迹末端有时落在车后，固定回正防止反向追点。
+        self.pursuit.reset()
+        return 0.0
+
+    def _goal_constraint(self, msg, ego_s, speed, goal_dist, target, sim_now):
+        if self.hold_start is not None:
+            return 0.0, "hold"
+        if goal_dist is None:
+            return 0.0, None
+        if goal_dist <= self.cfg.STOP_CAPTURE and speed <= 0.055:
+            self.hold_start = sim_now
+            self._hold_point = self._prev_position
+            return 0.0, "hold"
+        pose = msg.pose_gnss
+        z = number(getattr(pose, "pos_z", None), None)
+        vz = number(getattr(pose, "vel_z", None), None)
+        self._hill_back = False
+        if self._hill_last:
+            stamp, d, alt = self._hill_last
+            delta = d - goal_dist
+            dt = sim_now - stamp
+            if 0.001 < dt < 0.4:
+                self._hill_back = delta < -max(0.001, 0.040 * dt) and goal_dist > 0.0
+                if speed > 0.45 and delta > 0:
+                    # GNSS 高度差或竖直速度给出坡度。没有高度信息时仍使用车速反馈。
+                    if z is not None and alt is not None and abs(z - alt) > 1e-5:
+                        sin_grade = (z - alt) / math.hypot(z - alt, delta)
+                    elif vz is not None:
+                        sin_grade = vz / speed
+                    else:
+                        # 缺少高度时，用水平位移相对路程的缩短量估计坡度，踏板反馈辅助判别方向。
+                        travel = dt * (speed + self._previous_v) * 0.5
+                        ratio = clamp(delta / max(1e-5, travel), 0.0, 1.0)
+                        brake = msg.main_vehicle.brake
+                        if brake is None:
+                            brake = self.longitudinal.last_brake
+                        sign = -1 if brake > 0.012 or self._hill_grade < -0.5 else 1
+                        if self.longitudinal.stopping:
+                            sign = math.copysign(1.0, self._hill_grade)
+                        sin_grade = (
+                            sign * math.sqrt(1.0 - ratio * ratio)
+                            if ratio < 0.997
+                            else 0.0
+                        )
+                    self._hill_grade += min(1.0, dt / 0.36) * (
+                        clamp(9.81 * sin_grade, -2.65, 2.65) - self._hill_grade
+                    )
+        self._previous_v = speed
+        self._hill_last = (sim_now, goal_dist, z)
+        c = self.longitudinal
+        c.grade = self._hill_grade
+        c.backwards = self._hill_back
+        envelope = stopping_speed(goal_dist - self.cfg.STOP_AIM, c.decel(), c.delay())
+        return min(target, self.cfg.STRAIGHT_SPEED, max(0.08, envelope)), None
+
+    def _pedals(self, msg, speed, target, now, forward, waiting):
+        c = self.longitudinal
+        if self._urgent or not forward or target <= 0 or self._goal_dist is None:
+            return c.command(speed, 0.0, now, straight=False)
+        c.remaining = self._goal_dist
+        c.restricted = waiting or target < self._dbg["goal"] - 1e-6
+        return c.command(speed, target, now, straight=True)
 
 
 # ================= 第 17 题  丁字路口通行  [s17_junction_t.py] =================
+class JunctionPedals(BaseLongitudinal):
+    def _reset_straight(self):
+        self._pedal_model = "junction_v25"
+        self._still_time = 0.0
+        self._assist = False
+        self._launch = True
+        self._launch_level = self.cfg.LAUNCH_PEDAL
+        self._rolling_time = 0.0
+        self.settle = 0.0
+
+    def _start(self, v, high, dt):
+        # 静止时缓慢试探，车身微动后继续维持牵引，避免只走几厘米又停。
+        self._still_time += dt
+        self._assist = self._still_time > 0.55
+        self.drive_mode = (
+            "junction_v25_assist" if self._assist else "junction_v25_launch"
+        )
+        if high > 2.45 or self.filtered_accel > 1.90:
+            self._launch_level = min(self._launch_level, 0.0023)
+            self.drive_mode = "junction_v25_ease"
+            return min(self.cfg.MAX_THROTTLE, 0.00045), 0.0
+        if high > 1.35:
+            self._launch_level = min(self._launch_level, 0.0026)
+        elif self._assist:
+            change = clamp(
+                0.0019 * (0.83 - max(self.filtered_accel, 0.65 * high)), -0.004, 0.00062
+            )
+            # 长延迟下不能在动力尚未接合时持续累加。确认微动后再平缓补偿。
+            ceiling = 0.00405
+            if v > 0.045 or self._still_time > 3.35:
+                ceiling = 0.0052
+                if v < 0.3 and high < 0.4:
+                    change = max(change, 0.00092)
+            self._launch_level = clamp(
+                self._launch_level + dt * change,
+                0.0021,
+                max(ceiling, self._launch_level),
+            )
+        u = self._launch_level
+        if self._last_speed is not None:
+            u = min(u, self.last_throttle + 0.0045 * dt)
+        return min(self.cfg.MAX_THROTTLE, u), 0.0
+
+    def _straight_command(self, v, target, dt):
+        a, af = self._accel, self.filtered_accel
+        high = max(a, af)
+        clear = (
+            self.clear and target >= 1.5 and self.last_brake <= 0 and v < target - 0.35
+        )
+        if not clear or v >= 1.70:
+            self._launch = False
+        elif self._launch:
+            self._rolling_time = self._rolling_time + dt if v >= 1.15 else 0.0
+            if self._rolling_time >= 0.32:
+                self._launch = False
+        elif v < 0.28:
+            self._launch = True
+            self._rolling_time = 0.0
+            self._launch_level = self.cfg.LAUNCH_PEDAL
+        if self._launch:
+            return self._start(v, high, dt)
+        self._still_time = 0.0
+        self._assist = False
+        if high > 2.55 or af > 2.15:
+            self.drive_mode = "junction_v25_ease"
+            return 0.0, 0.0
+
+        prediction = v + 0.24 * max(0.0, high)
+        want = clamp(1.25 * (target - prediction - 0.08), -0.85, 0.82)
+        if v > target + 0.13 or (self.last_brake > 0 and v > target + 0.03):
+            self.drive_mode = "junction_v25_trim"
+            b = clamp(
+                (v - target - 0.08) * 0.028,
+                0.0,
+                min(0.032, self.last_brake + 0.065 * dt),
+            )
+            if min(a, af) < -1.65:
+                b = 0.0
+            return 0.0, min(self.cfg.MAX_BRAKE, b)
+        if self.last_brake > 0:
+            return 0.0, 0.0
+        self.drive_mode = "junction_v25_bend" if self.bending else "junction_v25_drive"
+        if high > 1.4 or (a > 0.8 and a - af > 0.42):
+            self.settle = 0.15
+        self.settle = max(0.0, self.settle - dt)
+        blend = clamp((v - 1.1) / 1.8, 0.0, 1.0)
+        rate = clamp(
+            (0.005 + 0.009 * blend) * (want - max(af, 0.7 * a)),
+            -0.016 - 0.018 * blend,
+            0.0018 + 0.004 * blend,
+        )
+        limit = 0.00385 + 0.00735 * blend
+        u = clamp(self.last_throttle + rate * dt, 0.0, limit)
+        if self.settle > 0:
+            u = min(u, 0.0013)
+        if prediction > target + 0.05:
+            u = 0.0
+        return min(self.cfg.MAX_THROTTLE, u), 0.0
+
+
 class Scene17(SceneBase):
     NUMBER = 17
     TITLE = "丁字路口通行"
     KIND = SceneKind.INTERSECTION
-    SETTINGS = {
+    SETTINGS: ClassVar[dict] = {
         "INTERSECTION_SPEED": 6.5,
         "STOP_LINE_MARGIN": 1.5,
         "SIGNAL_LIGHT_HORIZON": 120.0,
+        "STRAIGHT_SPEED": 3.15,
+        "LAUNCH_PEDAL": 0.0038,
+        "LATERAL_ACCEL": 1.35,
+        "STEERING_RATE": 0.086,
+        "LOOKAHEAD_MIN": 1.7,
+        "LOOKAHEAD_GAIN": 0.40,
     }
     CROSSING = True
+    PEDALS = JunctionPedals
+    LOG_ALL = True
+
+    def _base_speed(self, msg, path, ego_s, sim_now):
+        fresh = self._base_target is None
+        cap = super()._base_speed(msg, path, ego_s, sim_now)
+        if fresh:
+            self._bend_until = -math.inf
+            self._plan_speed = self.cfg.STRAIGHT_SPEED
+        # 同时检查全局路线和滚动轨迹，提前减速，避免出弯时突然提速。
+        curve = path.max_curvature_ahead(ego_s, 11.0, step=1.0)
+        if self._measure_path is not path:
+            curve = max(
+                curve,
+                self._measure_path.max_curvature_ahead(self._measure_s, 11.0, step=1.0),
+            )
+        if curve > 0.03 or abs(self.pursuit.last_steering) > 0.12:
+            self._bend_until = sim_now + 0.65
+        self.longitudinal.bending = sim_now <= self._bend_until
+        desired = 1.98 if self.longitudinal.bending else self.cfg.STRAIGHT_SPEED
+        # 若进场已有较高车速，分段释放速度，实际踏板始终受 STRAIGHT_SPEED 约束。
+        if fresh:
+            self._plan_speed = max(desired, msg.main_vehicle.speed + 0.06)
+        dt = self._frame_dt
+        self._plan_speed = clamp(
+            desired, self._plan_speed - 0.58 * dt, self._plan_speed + 0.36 * dt
+        )
+        return min(cap, self._plan_speed)
+
+    def _pedals(self, msg, speed, target, now, forward, waiting):
+        c = self.longitudinal
+        if self._urgent or not forward or target <= 0:
+            return c.command(speed, 0.0, now, straight=False)
+        constrained = target < self._dbg["base"] - 1e-6
+        c.clear = (
+            not waiting
+            and not constrained
+            and self._path_source in ("route", "trajectory")
+        )
+        u, b = c.command(speed, target, now, straight=True)
+        if constrained and speed > target:
+            return 0.0, max(b, min(self.cfg.MAX_BRAKE, 0.18 * (speed - target)))
+        return u, b
+
+    def _steer(self, msg, path, ego_s, speed, forward, ego_d, parking):
+        previous = self.pursuit.last_steering
+        steering = super()._steer(msg, path, ego_s, speed, forward, ego_d, parking)
+        # 极小半径时用前方切线变化提前转向，缓弯维持原跟踪器输出。
+        ref = self._measure_path
+        s = self._measure_s
+        delta = wrap_angle(
+            ref.smooth_heading(s + 2.35) - ref.smooth_heading(max(0.0, s - 0.42))
+        )
+        if forward and abs(delta) > 0.60:
+            turn = clamp((abs(delta) - 0.60) / 0.39, 0.0, 1.0)
+            if delta > 0:
+                steering = min(steering, -turn)
+            else:
+                steering = max(steering, turn)
+        step = self.cfg.STEERING_RATE * 30.0 * self._frame_dt
+        steering = clamp(steering, previous - step, previous + step)
+        self.pursuit.last_steering = steering
+        return steering
 
 
 # ================= 第 18 题  十字路口通行  [s18_crossroads.py] =================
+class CrossroadsPedals(BaseLongitudinal):
+    def _reset_straight(self):
+        self._pedal_model = "crossroads_v27"
+        self._still_time = 0.0
+        self._assist = False
+        self._launch = True
+        self._launch_level = self.cfg.LAUNCH_PEDAL
+        self._rolling_time = 0.0
+        self.settle = 0.0
+        self.weak_time = 0.0
+        self.probe_time = 0.0
+        self.probe_start = None
+        self.low_gain = False
+        self.slow_roll = 0.0
+
+    def _start(self, v, high, dt):
+        # 静止时缓慢试探，车身微动后继续维持牵引，避免只走几厘米又停。
+        self._still_time += dt
+        self._assist = self._still_time > 0.55
+        self.drive_mode = (
+            "crossroads_v27_assist" if self._assist else "crossroads_v27_launch"
+        )
+        if high > 2.45 or self.filtered_accel > 1.90:
+            self._launch_level = min(self._launch_level, 0.0023)
+            self.drive_mode = "crossroads_v27_ease"
+            return min(self.cfg.MAX_THROTTLE, 0.00045), 0.0
+        if high > 1.35:
+            self._launch_level = min(self._launch_level, 0.0026)
+        elif self._assist:
+            change = clamp(
+                0.0019 * (0.83 - max(self.filtered_accel, 0.65 * high)), -0.004, 0.00062
+            )
+            # 长延迟下不能在动力尚未接合时持续累加。确认微动后再平缓补偿。
+            ceiling = 0.00405
+            if v > 0.045 or self._still_time > 3.35:
+                ceiling = 0.0052
+                if v < 0.3 and high < 0.4:
+                    change = max(change, 0.00092)
+            self._launch_level = clamp(
+                self._launch_level + dt * change,
+                0.0021,
+                max(ceiling, self._launch_level),
+            )
+        u = self._launch_level
+        if self._last_speed is not None:
+            u = min(u, self.last_throttle + 0.0045 * dt)
+        return min(self.cfg.MAX_THROTTLE, u), 0.0
+
+    def _straight_command(self, v, target, dt):
+        a, af = self._accel, self.filtered_accel
+        high = max(a, af)
+        # 小步提高油门后再次验证响应。动力未接合、车速不变时不切换。
+        if self._launch and self.clear and v < 0.16 and self._still_time < 1.1:
+            if self.probe_start is None:
+                if 0.05 < a < 0.13 and 0.0035 <= self.last_throttle <= 0.0037:
+                    self.weak_time += dt
+                else:
+                    self.weak_time = 0.0
+                if self.weak_time >= 0.17 and v > 0.01:
+                    self.probe_start = a
+            if self.probe_start is not None and 0.035 < a < 0.22:
+                self.probe_time += dt
+                if self.probe_time < 0.37:
+                    self.drive_mode = "crossroads_v27_probe"
+                    return min(0.00455, self.cfg.MAX_THROTTLE), 0.0
+                self.low_gain = 0.016 < a - self.probe_start < 0.075
+        if high > 1.5:
+            self.low_gain = False
+            self.probe_start = None
+        clear = (
+            self.clear and target >= 1.5 and self.last_brake <= 0 and v < target - 0.35
+        )
+        if not clear or v >= 1.70:
+            self._launch = False
+        elif self._launch:
+            self._rolling_time = self._rolling_time + dt if v >= 1.15 else 0.0
+            if self._rolling_time >= 0.32:
+                self._launch = False
+        elif v < 0.28:
+            self._launch = True
+            self._rolling_time = 0.0
+            self._launch_level = self.cfg.LAUNCH_PEDAL
+        # 仅在直道且前方可通行时补偿持续低速。等到车轮已滚动，避免动力接合延迟造成冲击。
+        if clear and not self.bending and 0.12 <= v < target - 0.55 and af < 1.15 and high < 2.1:
+            self.slow_roll += dt
+        else:
+            self.slow_roll = 0.0
+        if self.slow_roll >= 0.18:
+            self.drive_mode = "crossroads_v27_pull"
+            ceiling = min(0.012, 0.00395 + 0.00165*v*v)
+            rate = clamp(0.010*(1.20 - af) - 0.004*max(0, a-af), -0.012, 0.006)
+            return clamp(self.last_throttle + dt*rate, 0, min(ceiling, self.cfg.MAX_THROTTLE)), 0.0
+        if self._launch:
+            return self._start(v, high, dt)
+        self._still_time = 0.0
+        self._assist = False
+        if high > 2.55 or af > 2.15:
+            self.drive_mode = "crossroads_v27_ease"
+            return 0.0, 0.0
+
+        prediction = v + 0.24 * max(0.0, high)
+        want = clamp(1.25 * (target - prediction - 0.08), -0.85, 0.82)
+        if v > target + 0.13 or (self.last_brake > 0 and v > target + 0.03):
+            self.drive_mode = "crossroads_v27_trim"
+            b = clamp(
+                (v - target - 0.08) * 0.028,
+                0.0,
+                min(0.032, self.last_brake + 0.065 * dt),
+            )
+            if min(a, af) < -1.65:
+                b = 0.0
+            return 0.0, min(self.cfg.MAX_BRAKE, b)
+        if self.last_brake > 0:
+            return 0.0, 0.0
+        self.drive_mode = "crossroads_v27_bend" if self.bending else "crossroads_v27_drive"
+        if high > 1.4 or (a > 0.8 and a - af > 0.42):
+            self.settle = 0.15
+        self.settle = max(0.0, self.settle - dt)
+        blend = clamp((v - 1.1) / 1.8, 0.0, 1.0)
+        rate = clamp(
+            (0.005 + 0.009 * blend) * (want - max(af, 0.7 * a)),
+            -0.016 - 0.018 * blend,
+            0.0018 + 0.004 * blend,
+        )
+        limit = 0.00385 + 0.00735 * blend
+        u = clamp(self.last_throttle + rate * dt, 0.0, limit)
+        if self.settle > 0:
+            u = min(u, 0.0013)
+        if prediction > target + 0.05:
+            u = 0.0
+        return min(self.cfg.MAX_THROTTLE, u), 0.0
+
+
 class Scene18(SceneBase):
     NUMBER = 18
     TITLE = "十字路口通行"
     KIND = SceneKind.INTERSECTION
-    SETTINGS = {
+    SETTINGS: ClassVar[dict] = {
         "INTERSECTION_SPEED": 6.5,
         "STOP_LINE_MARGIN": 1.5,
         "SIGNAL_LATERAL": 13.0,
+        "STRAIGHT_SPEED": 3.9,
+        "LAUNCH_PEDAL": 0.0036,
+        "LATERAL_ACCEL": 1.35,
+        "STEERING_RATE": 0.086,
+        "LOOKAHEAD_MIN": 1.7,
+        "LOOKAHEAD_GAIN": 0.40,
     }
     CROSSING = True
+    PEDALS = CrossroadsPedals
+    LOG_ALL = True
+
+    def _step_valid(self, msg):
+        # 引擎在速度低于 0.08 时补足驻车制动力。临时配置只用于本帧正常等灯。
+        original = self.cfg
+        try:
+            return super()._step_valid(msg)
+        finally:
+            self.cfg = original
+
+    def _base_speed(self, msg, path, ego_s, sim_now):
+        fresh = self._base_target is None
+        cap = super()._base_speed(msg, path, ego_s, sim_now)
+        if fresh:
+            self._bend_until = -math.inf
+            self._weak_drive = False
+            self._light_hold = False
+            self._plan_speed = self.cfg.STRAIGHT_SPEED
+        # 同时检查全局路线和滚动轨迹，提前减速，避免出弯时突然提速。
+        curve = path.max_curvature_ahead(ego_s, 11.0, step=1.0)
+        if self._measure_path is not path:
+            curve = max(
+                curve,
+                self._measure_path.max_curvature_ahead(self._measure_s, 11.0, step=1.0),
+            )
+        if curve > 0.03 or abs(self.pursuit.last_steering) > 0.12:
+            self._bend_until = sim_now + 0.65
+        self.longitudinal.bending = sim_now <= self._bend_until
+        desired = 1.98 if self.longitudinal.bending else self.cfg.STRAIGHT_SPEED
+        # 若进场已有较高车速，分段释放速度，实际踏板始终受 STRAIGHT_SPEED 约束。
+        if fresh:
+            self._plan_speed = max(desired, msg.main_vehicle.speed + 0.06)
+        dt = self._frame_dt
+        self._plan_speed = clamp(
+            desired, self._plan_speed - 0.58 * dt, self._plan_speed + 0.36 * dt
+        )
+        if self._weak_drive and not self.longitudinal.bending:
+            return min(cap, 4.55)
+        return min(cap, self._plan_speed)
+
+    def _signal_constraint(self, msg, path, measure_path, measure_s, ego_s, speed, target):
+        cap, blocked = super()._signal_constraint(
+            msg, path, measure_path, measure_s, ego_s, speed, target)
+        self._stop_distance = None
+        if self._weak_drive:
+            return cap, blocked
+        if blocked and self._signal_memory is not None:
+            gap = self._signal_memory.gap - self._half_length(msg) - self.cfg.STOP_LINE_MARGIN
+            self._stop_distance = gap
+            # 为制动响应预留时间，接近停止点时按剩余距离降低目标速度。
+            cap = min(cap, math.sqrt(0.16 + 2.1 * max(0, gap)) - 0.4, max(0, gap))
+        self._signal_cap = cap
+        return cap, blocked
+
+    def _pedals(self, msg, speed, target, now, forward, waiting):
+        c = self.longitudinal
+        dist = getattr(self, "_stop_distance", None)
+        signal_only = dist is not None and target >= self._signal_cap - 1e-6
+        release = self._light_hold
+        self._light_hold = False
+        if (signal_only and forward and not self._urgent and target <= 0
+                and dist > -0.85 and speed < (0.28 if release else 0.14)):
+            self._light_hold = True
+            c.command(speed, 0.0, now, straight=False)
+            c.drive_mode = "crossroads_v27_hold"
+            self.cfg = copy(self.cfg)
+            self.cfg.MAX_BRAKE = 0.009
+            return 0.0, self.cfg.MAX_BRAKE
+        if getattr(c, "low_gain", False):
+            self._weak_drive = True
+        if self._weak_drive and (c._accel > 4.35 or c.filtered_accel > 4.1):
+            self._weak_drive = False
+        if self._weak_drive:
+            if speed < 0.08 and target <= 0:
+                self._weak_drive = False
+            return super()._pedals(msg, speed, target, now, forward, waiting)
+        # 正常红灯停车时避免低速直接满刹。紧急避障或制动距离不足时保留强制制动。
+        if (signal_only and forward and not self._urgent and target <= 0
+                and speed >= 0.08 and speed**2/3.0 + 0.2*speed < dist + 1.1):
+            c.command(speed, 0.0, now, straight=False)
+            c.drive_mode = "crossroads_v27_stop"
+            return 0.0, clamp(0.045 * speed, 0.006, 0.033)
+        if self._urgent or not forward or target <= 0:
+            return c.command(speed, 0.0, now, straight=False)
+        constrained = target < self._dbg["base"] - 1e-6
+        c.clear = (not waiting or signal_only) and not constrained and self._path_source in ("route", "trajectory")
+        # 真实放行、无冲突才恢复起步。保留速度差分历史，解除上一帧的制动记忆。
+        if release and c.clear and speed < 0.28 and target >= 1.5:
+            c.last_brake = 0.0
+            c.last_throttle = self.cfg.LAUNCH_PEDAL
+        previous_brake = c.last_brake
+        u, b = c.command(speed, target, now, straight=True)
+        if signal_only and dist < 0.45 and speed > 0.08:
+            u = 0.0
+        if constrained and speed > target:
+            if signal_only and dist > 0.0:
+                limit = min(0.065, previous_brake + 0.14*self._frame_dt)
+                b = min(limit, max(b, 0.09*(speed-target)))
+                if c._accel < -1.9:
+                    b = 0.0
+                c.last_brake = b
+                return 0.0, b
+            return 0.0, max(b, min(self.cfg.MAX_BRAKE, 0.18 * (speed - target)))
+        return u, b
+
+    def _steer(self, msg, path, ego_s, speed, forward, ego_d, parking):
+        if self._light_hold:
+            self.pursuit.last_steering = 0.0
+            return 0.0
+        previous = self.pursuit.last_steering
+        steering = super()._steer(msg, path, ego_s, speed, forward, ego_d, parking)
+        # 极小半径时用前方切线变化提前转向，缓弯维持原跟踪器输出。
+        ref = self._measure_path
+        s = self._measure_s
+        delta = wrap_angle(
+            ref.smooth_heading(s + 2.35) - ref.smooth_heading(max(0.0, s - 0.42))
+        )
+        if forward and abs(delta) > 0.60:
+            turn = clamp((abs(delta) - 0.60) / 0.39, 0.0, 1.0)
+            if delta > 0:
+                steering = min(steering, -turn)
+            else:
+                steering = max(steering, turn)
+        step = self.cfg.STEERING_RATE * 30.0 * self._frame_dt
+        steering = clamp(steering, previous - step, previous + step)
+        self.pursuit.last_steering = steering
+        return steering
 
 
 # ================= 第 19 题  无保护左转  [s19_unprotected_left.py] =================
+class LeftTurnPedals(BaseLongitudinal):
+    def _reset_straight(self):
+        self._pedal_model = "left_v29"
+        self._still_time = 0.0
+        self._assist = False
+        self._launch = True
+        self._launch_level = self.cfg.LAUNCH_PEDAL
+        self._rolling_time = 0.0
+        self.settle = 0.0
+        self.weak_time = 0.0
+        self.probe_time = 0.0
+        self.probe_start = None
+        self.low_gain = False
+        self.slow_roll = 0.0
+
+    def _start(self, v, high, dt):
+        # 静止时缓慢试探，车身微动后继续维持牵引，避免只走几厘米又停。
+        self._still_time += dt
+        self._assist = self._still_time > 0.55
+        self.drive_mode = "left_v29_assist" if self._assist else "left_v29_launch"
+        if high > 2.45 or self.filtered_accel > 1.90:
+            self._launch_level = min(self._launch_level, 0.0023)
+            self.drive_mode = "left_v29_ease"
+            return min(self.cfg.MAX_THROTTLE, 0.00045), 0.0
+        if high > 1.35:
+            self._launch_level = min(self._launch_level, 0.0026)
+        elif self._assist:
+            change = clamp(
+                0.0019 * (0.83 - max(self.filtered_accel, 0.65 * high)), -0.004, 0.00062
+            )
+            # 长延迟下不能在动力尚未接合时持续累加。确认微动后再平缓补偿。
+            ceiling = 0.00405
+            if v > 0.045 or self._still_time > 3.35:
+                ceiling = 0.0052
+                if v < 0.3 and high < 0.4:
+                    change = max(change, 0.00092)
+            self._launch_level = clamp(
+                self._launch_level + dt * change,
+                0.0021,
+                max(ceiling, self._launch_level),
+            )
+        u = self._launch_level
+        if self._last_speed is not None:
+            u = min(u, self.last_throttle + 0.0045 * dt)
+        return min(self.cfg.MAX_THROTTLE, u), 0.0
+
+    def _straight_command(self, v, target, dt):
+        a, af = self._accel, self.filtered_accel
+        high = max(a, af)
+        # 小步提高油门后再次验证响应。动力未接合、车速不变时不切换。
+        if self._launch and self.clear and v < 0.16 and self._still_time < 1.1:
+            if self.probe_start is None:
+                if 0.05 < a < 0.13 and 0.0035 <= self.last_throttle <= 0.0037:
+                    self.weak_time += dt
+                else:
+                    self.weak_time = 0.0
+                if self.weak_time >= 0.17 and v > 0.01:
+                    self.probe_start = a
+            if self.probe_start is not None and 0.035 < a < 0.22:
+                self.probe_time += dt
+                if self.probe_time < 0.37:
+                    self.drive_mode = "left_v29_probe"
+                    return min(0.00455, self.cfg.MAX_THROTTLE), 0.0
+                self.low_gain = 0.016 < a - self.probe_start < 0.075
+        if high > 1.5:
+            self.low_gain = False
+            self.probe_start = None
+        clear = (
+            self.clear and target >= 1.5 and self.last_brake <= 0 and v < target - 0.35
+        )
+        if not clear or v >= 1.70:
+            self._launch = False
+        elif self._launch:
+            self._rolling_time = self._rolling_time + dt if v >= 1.15 else 0.0
+            if self._rolling_time >= 0.32:
+                self._launch = False
+        elif v < 0.28:
+            self._launch = True
+            self._rolling_time = 0.0
+            self._launch_level = self.cfg.LAUNCH_PEDAL
+        # 仅在直道且前方可通行时补偿持续低速。等到车轮已滚动，避免动力接合延迟造成冲击。
+        if (
+            clear
+            and not self.bending
+            and 0.12 <= v < target - 0.55
+            and af < 1.15
+            and high < 2.1
+        ):
+            self.slow_roll += dt
+        else:
+            self.slow_roll = 0.0
+        if self.slow_roll >= 0.18:
+            self.drive_mode = "left_v29_pull"
+            ceiling = min(0.012, 0.00395 + 0.00165 * v * v)
+            rate = clamp(0.010 * (1.20 - af) - 0.004 * max(0, a - af), -0.012, 0.006)
+            return clamp(
+                self.last_throttle + dt * rate, 0, min(ceiling, self.cfg.MAX_THROTTLE)
+            ), 0.0
+        if self._launch:
+            return self._start(v, high, dt)
+        self._still_time = 0.0
+        self._assist = False
+        if high > 2.55 or af > 2.15:
+            self.drive_mode = "left_v29_ease"
+            return 0.0, 0.0
+
+        prediction = v + 0.24 * max(0.0, high)
+        want = clamp(1.25 * (target - prediction - 0.08), -0.85, 0.82)
+        if v > target + 0.13 or (self.last_brake > 0 and v > target + 0.03):
+            self.drive_mode = "left_v29_trim"
+            b = clamp(
+                (v - target - 0.08) * 0.028,
+                0.0,
+                min(0.032, self.last_brake + 0.065 * dt),
+            )
+            if min(a, af) < -1.65:
+                b = 0.0
+            return 0.0, min(self.cfg.MAX_BRAKE, b)
+        if self.last_brake > 0:
+            return 0.0, 0.0
+        self.drive_mode = "left_v29_bend" if self.bending else "left_v29_drive"
+        if high > 1.4 or (a > 0.8 and a - af > 0.42):
+            self.settle = 0.15
+        self.settle = max(0.0, self.settle - dt)
+        blend = clamp((v - 1.1) / 1.8, 0.0, 1.0)
+        rate = clamp(
+            (0.005 + 0.009 * blend) * (want - max(af, 0.7 * a)),
+            -0.016 - 0.018 * blend,
+            0.0018 + 0.004 * blend,
+        )
+        limit = 0.00385 + 0.00735 * blend
+        u = clamp(self.last_throttle + rate * dt, 0.0, limit)
+        if self.settle > 0:
+            u = min(u, 0.0013)
+        if prediction > target + 0.05:
+            u = 0.0
+        return min(self.cfg.MAX_THROTTLE, u), 0.0
+
+
 class Scene19(SceneBase):
     NUMBER = 19
     TITLE = "无保护左转"
     KIND = SceneKind.INTERSECTION
-    SETTINGS = {
+    SETTINGS: ClassVar[dict] = {
         "INTERSECTION_SPEED": 6.5,
         "STOP_LINE_MARGIN": 1.5,
+        "SIGNAL_LATERAL": 12.0,
         "CLEAR_SECONDS": 0.45,
+        "STRAIGHT_SPEED": 3.9,
+        "LAUNCH_PEDAL": 0.0036,
+        "LATERAL_ACCEL": 1.35,
+        "STEERING_RATE": 0.086,
+        "LOOKAHEAD_MIN": 1.7,
+        "LOOKAHEAD_GAIN": 0.40,
     }
-    SIGNAL_DIRECTION = STRAIGHT
     CROSSING = True
+    SIGNAL_DIRECTION = LEFT_TURN
+    PEDALS = LeftTurnPedals
+    LOG_ALL = True
+
+    def _step_valid(self, msg):
+        # 引擎在速度低于 0.08 时补足驻车制动力。临时配置只用于本帧正常等灯。
+        original = self.cfg
+        try:
+            return super()._step_valid(msg)
+        finally:
+            self.cfg = original
+
+    def _base_speed(self, msg, path, ego_s, sim_now):
+        fresh = self._base_target is None
+        cap = super()._base_speed(msg, path, ego_s, sim_now)
+        if fresh:
+            self._bend_until = -math.inf
+            self._weak_drive = False
+            self._light_hold = False
+            self._entry_heading = path.smooth_heading(ego_s)
+            self._entry_key = None
+            self._brake_since = None
+            self._sensitive_brake = False
+            self._prepare_stop = False
+            self._phase_end = None
+            self._plan_speed = self.cfg.STRAIGHT_SPEED
+        # 同时检查全局路线和滚动轨迹，提前减速，避免出弯时突然提速。
+        curve = path.max_curvature_ahead(ego_s, 11.0, step=1.0)
+        if self._measure_path is not path:
+            curve = max(
+                curve,
+                self._measure_path.max_curvature_ahead(self._measure_s, 11.0, step=1.0),
+            )
+        if curve > 0.03 or abs(self.pursuit.last_steering) > 0.12:
+            self._bend_until = sim_now + 0.65
+        self.longitudinal.bending = sim_now <= self._bend_until
+        desired = 1.98 if self.longitudinal.bending else self.cfg.STRAIGHT_SPEED
+        # 若进场已有较高车速，分段释放速度，实际踏板始终受 STRAIGHT_SPEED 约束。
+        if fresh:
+            self._plan_speed = max(desired, msg.main_vehicle.speed + 0.06)
+        dt = self._frame_dt
+        self._plan_speed = clamp(
+            desired, self._plan_speed - 0.58 * dt, self._plan_speed + 0.36 * dt
+        )
+        if self._weak_drive and not self.longitudinal.bending:
+            return min(cap, 4.55)
+        return min(cap, self._plan_speed)
+
+    def _lane_debug(self, x, y):
+        return (
+            super()._lane_debug(x, y)
+            + " 灯组(id/road/左/直/前/侧)="
+            + getattr(self, "_lamp_debug", "")
+        )
+
+    def _signal_constraint(
+        self, msg, path, measure_path, measure_s, ego_s, speed, target
+    ):
+        # 灯杆位于入口对面，沿弯道投影会把横向道路的灯误当成本车灯。
+        # 只用入口直线定位停止线和灯组，转向和避让仍使用真实弯道。
+        x, y = self._prev_position
+        ux, uy = math.cos(self._entry_heading), math.sin(self._entry_heading)
+        axis = Path([(x, y), (x + 130 * ux, y + 130 * uy)])
+        rid = _nearest_road_id(self.static, x, y)
+        lines = line_candidates(self.static, axis, 0, self.cfg.SIGNAL_LIGHT_HORIZON)
+        gap = min((d for d, _, zebra in lines if not zebra), default=None)
+        ranked, info = [], []
+        for lamp in msg.lights:
+            lx, ly = xy(lamp.position)
+            front = (lx - x) * ux + (ly - y) * uy
+            side = (ly - y) * ux - (lx - x) * uy
+            key = (
+                str(field(lamp, "id", default="")),
+                str(field(lamp, "road_id", default="")),
+            )
+            left, _ = _state_for_movement(lamp, LEFT_TURN)
+            straight, _ = _state_for_movement(lamp, STRAIGHT)
+            info.append(
+                f"{key[0]}/{key[1]}/{left.name}/{straight.name}/{front:.1f}/{side:.1f}"
+            )
+            if self._entry_key is not None and key != self._entry_key:
+                continue
+            if front < -1 or front > self.cfg.SIGNAL_LIGHT_HORIZON:
+                continue
+            same = rid is not None and key[1] == str(rid)
+            if abs(side) > self.cfg.SIGNAL_LATERAL and not same:
+                continue
+            if gap is not None and not -5 <= front - gap <= 55:
+                continue
+            ranked.append((abs(side) + (0 if same else 20), key, lamp))
+        self._lamp_debug = " ".join(info)
+        view = copy(msg)
+        view.lights = [min(ranked, key=lambda item: item[:2])[2]] if ranked else []
+        if self._passed_lights:
+            self._stop_distance = None
+            self._last_signal = None
+            return target, False
+        cap, blocked = super()._signal_constraint(
+            msg=view,
+            path=path,
+            measure_path=axis,
+            measure_s=0.0,
+            ego_s=ego_s,
+            speed=speed,
+            target=target,
+        )
+        if self._signal_memory is not None:
+            self._entry_key = self._signal_memory.key
+        if self._passed_lights:
+            self._last_signal = None
+            self._stop_distance = None
+            return target, False
+        self._stop_distance = None
+        # 绿灯末段：以车头抵达停止线所需时间判断能否在变灯前进入。
+        # 剩余时间缺失或一直为零时不据此停车，也不按倒计时自行放行。
+        signal = self._last_signal
+        now = float(msg.scene_status.used_time)
+        if blocked or signal is None or signal.state.name != "GREEN":
+            self._prepare_stop = False
+            self._phase_end = None
+        elif self._signal_memory is not None:
+            front = self._signal_memory.gap - self._half_length(msg)
+            remaining = signal.remaining
+            if self._phase_end is not None and (
+                now > self._phase_end + 0.35 or now + remaining > self._phase_end + 0.6
+            ):
+                self._prepare_stop = False
+                self._phase_end = None
+            if not self._prepare_stop and 0 < remaining <= 4.5:
+                reach = max(speed, 0.55) * max(remaining - 0.4, 0)
+                room = front - self.cfg.STOP_LINE_MARGIN
+                if front > reach and room > 0.30 * speed + speed * speed / 4.4:
+                    self._prepare_stop = True
+                    self._phase_end = now + remaining
+            if self._prepare_stop:
+                blocked = True
+        if blocked and self._signal_memory is not None:
+            gap = (
+                self._signal_memory.gap
+                - self._half_length(msg)
+                - self.cfg.STOP_LINE_MARGIN
+            )
+            self._stop_distance = gap
+            cap = min(cap, stopping_speed(gap, 0.88, 0.55), max(0, gap))
+            if gap <= 0.22:
+                cap = 0.0
+        self._signal_cap = cap
+        return cap, blocked
+
+    def _pedals(self, msg, speed, target, now, forward, waiting):
+        c = self.longitudinal
+        dist = getattr(self, "_stop_distance", None)
+        signal_only = dist is not None and target >= self._signal_cap - 1e-6
+        if not signal_only or c.last_brake <= 0:
+            self._brake_since = None
+            self._sensitive_brake = False
+        release = self._light_hold
+        self._light_hold = False
+        if (
+            signal_only
+            and forward
+            and not self._urgent
+            and target <= 0
+            and dist > -1.40
+            and speed < (0.28 if release else 0.14)
+        ):
+            self._light_hold = True
+            c.command(speed, 0.0, now, straight=False)
+            c.drive_mode = "left_v29_hold"
+            self.cfg = copy(self.cfg)
+            self.cfg.MAX_BRAKE = 0.009
+            return 0.0, self.cfg.MAX_BRAKE
+        if getattr(c, "low_gain", False):
+            self._weak_drive = True
+        if self._weak_drive and (c._accel > 4.35 or c.filtered_accel > 4.1):
+            self._weak_drive = False
+        if self._weak_drive:
+            if speed < 0.08 and target <= 0:
+                self._weak_drive = False
+            return super()._pedals(msg, speed, target, now, forward, waiting)
+        # 突然变红时按车头剩余空间分配制动，保留安全控制的紧急制动优先级。
+        if (
+            signal_only
+            and forward
+            and not self._urgent
+            and speed >= 0.08
+            and (target <= 0 or (speed > target + 0.55 and dist < 2.0))
+        ):
+            last = c.last_brake
+            if self._brake_since is None:
+                self._brake_since = now
+            c.command(speed, 0.0, now, straight=False)
+            c.drive_mode = "left_v29_stop"
+            room = max(0.15, dist + self.cfg.STOP_LINE_MARGIN - 0.35 - 0.16 * speed)
+            required = speed**2 / (2 * room)
+            effort = clamp(max(0.032 * speed, required / 32), 0.006, 0.105)
+            if c._accel < -2.7 and (last < 0.08 or required < 2.3):
+                effort = min(effort, max(0.012, last - 0.32 * self._frame_dt))
+            elif c._accel < -1.7:
+                effort = min(effort, max(0.015, last))
+            if speed > 1.5:
+                limit = max(0.046, last + 0.18 * self._frame_dt)
+            else:
+                limit = last + 0.20 * self._frame_dt
+            if now - self._brake_since >= 0.15 and c._accel > -1.3 and required > 1.8:
+                limit = max(limit, last + 0.58 * self._frame_dt)
+                effort = min(0.115, required / 23)
+            if c._accel < -2.85 and last <= 0.075:
+                self._sensitive_brake = True
+            if self._sensitive_brake or now - self._brake_since < 0.115:
+                limit = min(limit, 0.047)
+            return 0.0, min(effort, limit, self.cfg.MAX_BRAKE)
+        if self._urgent or not forward or target <= 0:
+            return c.command(speed, 0.0, now, straight=False)
+        constrained = target < self._dbg["base"] - 1e-6
+        c.clear = (
+            (not waiting or signal_only)
+            and not constrained
+            and self._path_source in ("route", "trajectory")
+        )
+        # 真实放行、无冲突才恢复起步。保留速度差分历史，解除上一帧的制动记忆。
+        if release and c.clear and speed < 0.28 and target >= 1.5:
+            c.last_brake = 0.0
+            c.last_throttle = self.cfg.LAUNCH_PEDAL
+        previous_brake = c.last_brake
+        u, b = c.command(speed, target, now, straight=True)
+        if signal_only and dist < 0.45 and speed > 0.08:
+            u = 0.0
+        if constrained and speed > target:
+            if signal_only and dist > 0.0:
+                limit = min(0.049, previous_brake + 0.13 * self._frame_dt)
+                b = min(limit, max(b, 0.09 * (speed - target)))
+                if c._accel < -1.9:
+                    b = 0.0
+                c.drive_mode = "left_v29_approach"
+                c.last_brake = b
+                return 0.0, b
+            return 0.0, max(b, min(self.cfg.MAX_BRAKE, 0.18 * (speed - target)))
+        return u, b
+
+    def _steer(self, msg, path, ego_s, speed, forward, ego_d, parking):
+        if self._light_hold:
+            self.pursuit.last_steering = 0.0
+            return 0.0
+        previous = self.pursuit.last_steering
+        steering = super()._steer(msg, path, ego_s, speed, forward, ego_d, parking)
+        # 极小半径时用前方切线变化提前转向，缓弯维持原跟踪器输出。
+        ref = self._measure_path
+        s = self._measure_s
+        delta = wrap_angle(
+            ref.smooth_heading(s + 2.35) - ref.smooth_heading(max(0.0, s - 0.42))
+        )
+        if forward and abs(delta) > 0.60:
+            turn = clamp((abs(delta) - 0.60) / 0.39, 0.0, 1.0)
+            if delta > 0:
+                steering = min(steering, -turn)
+            else:
+                steering = max(steering, turn)
+        step = self.cfg.STEERING_RATE * 30.0 * self._frame_dt
+        steering = clamp(steering, previous - step, previous + step)
+        self.pursuit.last_steering = steering
+        return steering
 
 
 # ================= 第 20 题  有行人右转  [s20_right_pedestrian.py] =================
+class RightTurnPedals(BaseLongitudinal):
+    def _reset_straight(self):
+        self._pedal_model = "right_v31"
+        self._still_time = 0.0
+        self._assist = False
+        self._launch = True
+        self._launch_level = self.cfg.LAUNCH_PEDAL
+        self._rolling_time = 0.0
+        self.settle = 0.0
+        self.weak_time = 0.0
+        self.probe_time = 0.0
+        self.probe_start = None
+        self.low_gain = False
+        self.slow_roll = 0.0
+
+    def _start(self, v, high, dt):
+        # 静止时缓慢试探，车身微动后继续维持牵引，避免只走几厘米又停。
+        self._still_time += dt
+        self._assist = self._still_time > 0.55
+        self.drive_mode = "right_v31_assist" if self._assist else "right_v31_launch"
+        if high > 2.45 or self.filtered_accel > 1.90:
+            self._launch_level = min(self._launch_level, 0.0023)
+            self.drive_mode = "right_v31_ease"
+            return min(self.cfg.MAX_THROTTLE, 0.00045), 0.0
+        if high > 1.35:
+            self._launch_level = min(self._launch_level, 0.0026)
+        elif self._assist:
+            change = clamp(
+                0.0019 * (0.83 - max(self.filtered_accel, 0.65 * high)), -0.004, 0.00062
+            )
+            # 长延迟下不能在动力尚未接合时持续累加。确认微动后再平缓补偿。
+            ceiling = 0.00405
+            if v > 0.045 or self._still_time > 3.35:
+                ceiling = 0.0052
+                if v < 0.3 and high < 0.4:
+                    change = max(change, 0.00092)
+            self._launch_level = clamp(
+                self._launch_level + dt * change,
+                0.0021,
+                max(ceiling, self._launch_level),
+            )
+        u = self._launch_level
+        if self._last_speed is not None:
+            u = min(u, self.last_throttle + 0.0045 * dt)
+        return min(self.cfg.MAX_THROTTLE, u), 0.0
+
+    def _straight_command(self, v, target, dt):
+        a, af = self._accel, self.filtered_accel
+        high = max(a, af)
+        # 小步提高油门后再次验证响应。动力未接合、车速不变时不切换。
+        if self._launch and self.clear and v < 0.16 and self._still_time < 1.1:
+            if self.probe_start is None:
+                if 0.05 < a < 0.13 and 0.0035 <= self.last_throttle <= 0.0037:
+                    self.weak_time += dt
+                else:
+                    self.weak_time = 0.0
+                if self.weak_time >= 0.17 and v > 0.01:
+                    self.probe_start = a
+            if self.probe_start is not None and 0.035 < a < 0.22:
+                self.probe_time += dt
+                if self.probe_time < 0.37:
+                    self.drive_mode = "right_v31_probe"
+                    return min(0.00455, self.cfg.MAX_THROTTLE), 0.0
+                self.low_gain = 0.016 < a - self.probe_start < 0.075
+        if high > 1.5:
+            self.low_gain = False
+            self.probe_start = None
+        clear = (
+            self.clear and target >= 1.5 and self.last_brake <= 0 and v < target - 0.35
+        )
+        if not clear or v >= 1.70:
+            self._launch = False
+        elif self._launch:
+            self._rolling_time = self._rolling_time + dt if v >= 1.15 else 0.0
+            if self._rolling_time >= 0.32:
+                self._launch = False
+        elif v < 0.28:
+            self._launch = True
+            self._rolling_time = 0.0
+            self._launch_level = self.cfg.LAUNCH_PEDAL
+        # 仅在直道且前方可通行时补偿持续低速。等到车轮已滚动，避免动力接合延迟造成冲击。
+        if (
+            clear
+            and not self.bending
+            and 0.12 <= v < target - 0.55
+            and af < 1.15
+            and high < 2.1
+        ):
+            self.slow_roll += dt
+        else:
+            self.slow_roll = 0.0
+        if self.slow_roll >= 0.18:
+            self.drive_mode = "right_v31_pull"
+            ceiling = min(0.012, 0.00395 + 0.00165 * v * v)
+            rate = clamp(0.010 * (1.20 - af) - 0.004 * max(0, a - af), -0.012, 0.006)
+            return clamp(
+                self.last_throttle + dt * rate, 0, min(ceiling, self.cfg.MAX_THROTTLE)
+            ), 0.0
+        if self._launch:
+            return self._start(v, high, dt)
+        self._still_time = 0.0
+        self._assist = False
+        if high > 2.55 or af > 2.15:
+            self.drive_mode = "right_v31_ease"
+            return 0.0, 0.0
+
+        prediction = v + 0.24 * max(0.0, high)
+        want = clamp(1.25 * (target - prediction - 0.08), -0.85, 0.82)
+        if v > target + 0.13 or (self.last_brake > 0 and v > target + 0.03):
+            self.drive_mode = "right_v31_trim"
+            b = clamp(
+                (v - target - 0.08) * 0.028,
+                0.0,
+                min(0.032, self.last_brake + 0.065 * dt),
+            )
+            if min(a, af) < -1.65:
+                b = 0.0
+            return 0.0, min(self.cfg.MAX_BRAKE, b)
+        if self.last_brake > 0:
+            return 0.0, 0.0
+        self.drive_mode = "right_v31_bend" if self.bending else "right_v31_drive"
+        if high > 1.4 or (a > 0.8 and a - af > 0.42):
+            self.settle = 0.15
+        self.settle = max(0.0, self.settle - dt)
+        blend = clamp((v - 1.1) / 1.8, 0.0, 1.0)
+        rate = clamp(
+            (0.005 + 0.009 * blend) * (want - max(af, 0.7 * a)),
+            -0.016 - 0.018 * blend,
+            0.0018 + 0.004 * blend,
+        )
+        limit = 0.00385 + 0.00735 * blend
+        u = clamp(self.last_throttle + rate * dt, 0.0, limit)
+        if self.settle > 0:
+            u = min(u, 0.0013)
+        if prediction > target + 0.05:
+            u = 0.0
+        return min(self.cfg.MAX_THROTTLE, u), 0.0
+
+
 class Scene20(SceneBase):
     NUMBER = 20
     TITLE = "有行人右转"
     KIND = SceneKind.INTERSECTION
-    SETTINGS = {
+    SETTINGS: ClassVar[dict] = {
         "INTERSECTION_SPEED": 6.5,
-        "PEDESTRIAN_HORIZON": 28.0,
+        "STOP_LINE_MARGIN": 1.5,
+        "SIGNAL_LATERAL": 12.0,
         "CLEAR_SECONDS": 0.45,
+        "PEDESTRIAN_HORIZON": 28.0,
+        "STRAIGHT_SPEED": 3.9,
+        "LAUNCH_PEDAL": 0.0036,
+        "LATERAL_ACCEL": 1.35,
+        "STEERING_RATE": 0.086,
+        "LOOKAHEAD_MIN": 1.7,
+        "LOOKAHEAD_GAIN": 0.40,
     }
-    SIGNAL_DIRECTION = RIGHT_TURN
     CROSSING = True
+    SIGNAL_DIRECTION = RIGHT_TURN
+    PEDALS = RightTurnPedals
+    LOG_ALL = True
+
+    def _step_valid(self, msg):
+        # 引擎在速度低于 0.08 时补足驻车制动力。临时配置只用于本帧正常等灯。
+        original = self.cfg
+        try:
+            return super()._step_valid(msg)
+        finally:
+            self.cfg = original
+
+    def _base_speed(self, msg, path, ego_s, sim_now):
+        fresh = self._base_target is None
+        cap = super()._base_speed(msg, path, ego_s, sim_now)
+        if fresh:
+            self._bend_until = -math.inf
+            self._weak_drive = False
+            self._light_hold = False
+            self._entry_heading = path.smooth_heading(ego_s)
+            self._entry_key = None
+            self._walk_until = -math.inf
+            self._walk_hold = False
+            self._brake_since = None
+            self._sensitive_brake = False
+            self._prepare_stop = False
+            self._phase_end = None
+            self._plan_speed = self.cfg.STRAIGHT_SPEED
+        # 同时检查全局路线和滚动轨迹，提前减速，避免出弯时突然提速。
+        curve = path.max_curvature_ahead(ego_s, 11.0, step=1.0)
+        if self._measure_path is not path:
+            curve = max(
+                curve,
+                self._measure_path.max_curvature_ahead(self._measure_s, 11.0, step=1.0),
+            )
+        if curve > 0.03 or abs(self.pursuit.last_steering) > 0.12:
+            self._bend_until = sim_now + 0.65
+        self.longitudinal.bending = sim_now <= self._bend_until
+        desired = 1.98 if self.longitudinal.bending else self.cfg.STRAIGHT_SPEED
+        # 若进场已有较高车速，分段释放速度，实际踏板始终受 STRAIGHT_SPEED 约束。
+        if fresh:
+            self._plan_speed = max(desired, msg.main_vehicle.speed + 0.06)
+        dt = self._frame_dt
+        self._plan_speed = clamp(
+            desired, self._plan_speed - 0.58 * dt, self._plan_speed + 0.36 * dt
+        )
+        if self._weak_drive and not self.longitudinal.bending:
+            return min(cap, 4.55)
+        return min(cap, self._plan_speed)
+
+    def _lane_debug(self, x, y):
+        return (
+            super()._lane_debug(x, y)
+            + " 灯组(id/road/右/直/前/侧)="
+            + getattr(self, "_lamp_debug", "")
+            + getattr(self, "_static_debug", "")
+        )
+
+    def _signal_constraint(
+        self, msg, path, measure_path, measure_s, ego_s, speed, target
+    ):
+        # 灯杆位于入口对面，沿弯道投影会把横向道路的灯误当成本车灯。
+        # 只用入口直线定位停止线和灯组，转向和避让仍使用真实弯道。
+        x, y = self._prev_position
+        ux, uy = math.cos(self._entry_heading), math.sin(self._entry_heading)
+        axis = Path([(x, y), (x + 130 * ux, y + 130 * uy)])
+        rid = _nearest_road_id(self.static, x, y)
+        lines = line_candidates(self.static, axis, 0, self.cfg.SIGNAL_LIGHT_HORIZON)
+        gap = min((d for d, _, zebra in lines if not zebra), default=None)
+        ranked, info = [], []
+        for lamp in msg.lights:
+            lx, ly = xy(lamp.position)
+            front = (lx - x) * ux + (ly - y) * uy
+            side = (ly - y) * ux - (lx - x) * uy
+            key = (
+                str(field(lamp, "id", default="")),
+                str(field(lamp, "road_id", default="")),
+            )
+            right, _ = _state_for_movement(lamp, RIGHT_TURN)
+            straight, _ = _state_for_movement(lamp, STRAIGHT)
+            info.append(
+                f"{key[0]}/{key[1]}/{right.name}/{straight.name}/{front:.1f}/{side:.1f}"
+            )
+            if self._entry_key is not None and key != self._entry_key:
+                continue
+            if front < -1 or front > self.cfg.SIGNAL_LIGHT_HORIZON:
+                continue
+            same = rid is not None and key[1] == str(rid)
+            if abs(side) > self.cfg.SIGNAL_LATERAL and not same:
+                continue
+            if gap is not None and not -5 <= front - gap <= 55:
+                continue
+            ranked.append((abs(side) + (0 if same else 20), key, lamp))
+        self._lamp_debug = " ".join(info)
+        view = copy(msg)
+        view.lights = [min(ranked, key=lambda item: item[:2])[2]] if ranked else []
+        if self._passed_lights:
+            self._stop_distance = None
+            self._last_signal = None
+            return target, False
+        cap, blocked = super()._signal_constraint(
+            msg=view,
+            path=path,
+            measure_path=axis,
+            measure_s=0.0,
+            ego_s=ego_s,
+            speed=speed,
+            target=target,
+        )
+        if self._signal_memory is not None:
+            self._entry_key = self._signal_memory.key
+        if self._passed_lights:
+            self._last_signal = None
+            self._stop_distance = None
+            return target, False
+        self._stop_distance = None
+        # 绿灯末段：以车头抵达停止线所需时间判断能否在变灯前进入。
+        # 剩余时间缺失或一直为零时不据此停车，也不按倒计时自行放行。
+        signal = self._last_signal
+        now = float(msg.scene_status.used_time)
+        if blocked or signal is None or signal.state.name != "GREEN":
+            self._prepare_stop = False
+            self._phase_end = None
+        elif self._signal_memory is not None:
+            front = self._signal_memory.gap - self._half_length(msg)
+            remaining = signal.remaining
+            if self._phase_end is not None and (
+                now > self._phase_end + 0.35 or now + remaining > self._phase_end + 0.6
+            ):
+                self._prepare_stop = False
+                self._phase_end = None
+            if not self._prepare_stop and 0 < remaining <= 4.5:
+                reach = max(speed, 0.55) * max(remaining - 0.4, 0)
+                room = front - self.cfg.STOP_LINE_MARGIN
+                if front > reach and room > 0.30 * speed + speed * speed / 4.4:
+                    self._prepare_stop = True
+                    self._phase_end = now + remaining
+            if self._prepare_stop:
+                blocked = True
+        if blocked and self._signal_memory is not None:
+            gap = (
+                self._signal_memory.gap
+                - self._half_length(msg)
+                - self.cfg.STOP_LINE_MARGIN
+            )
+            self._stop_distance = gap
+            cap = min(cap, stopping_speed(gap, 0.88, 0.55), max(0, gap))
+            if gap <= 0.22:
+                cap = 0.0
+        self._signal_cap = cap
+        return cap, blocked
+
+    def _fixture_gap(self, msg, ob):
+        # 静态灯架的长宽在物体自身坐标系下。用车身外接圆包住转弯时所有车身姿态。
+        if not (ob.length > 0 and ob.width > 0 and math.isfinite(ob.ori_z)):
+            return -math.inf
+        x, y = self._prev_position
+        angle = -math.radians(ob.ori_z)
+        c, s = math.cos(angle), math.sin(angle)
+        radius = 0.5 * math.hypot(msg.main_vehicle.length, msg.main_vehicle.width)
+
+        def gap(px, py):
+            dx, dy = px - ob.pos_x, py - ob.pos_y
+            along = max(0.0, abs(c * dx + s * dy) - ob.length / 2)
+            across = max(0.0, abs(c * dy - s * dx) - ob.width / 2)
+            return math.hypot(along, across) - radius
+
+        minimum = gap(x, y)
+        paths = [self._measure_path]
+        if self._last_path is not self._measure_path:
+            paths.append(self._last_path)
+        for path in paths:
+            start, _, _ = path.project(x, y)
+            ahead = min(10.0, path.length - start)
+            if ahead < 1.0 or math.dist((x, y), path.point_at(start)) > 0.65:
+                return -math.inf
+            count = math.ceil(ahead / 0.25)
+            step = ahead / count
+            for k in range(count + 1):
+                # 两个采样点间额外扣除半步，保守估计连续轨迹的间距。
+                minimum = min(minimum, gap(*path.point_at(start + k * step)) - step / 2)
+        return minimum
+
+    def _guard(self, msg, speed, target, forward):
+        self._static_debug = ""
+        if (
+            not forward
+            or not self._passed_lights
+            or self._path_source not in ("route", "trajectory")
+        ):
+            return super()._guard(msg, speed, target, forward)
+        view = copy(msg)
+        view.obstacles = []
+        for ob in msg.obstacles:
+            if (
+                ob.type == ObstacleType.STATIC
+                and math.hypot(ob.vel_x, ob.vel_y) < 0.01
+                and math.dist(self._prev_position, (ob.pos_x, ob.pos_y)) < 13
+                and any(
+                    math.dist(xy(lamp.position), (ob.pos_x, ob.pos_y)) < 0.35
+                    for lamp in msg.lights
+                )
+            ):
+                clearance = self._fixture_gap(msg, ob)
+                self._static_debug += f" 灯架长宽/角度/净距={ob.length:.2f}/{ob.width:.2f}/{ob.ori_z:.1f}/{clearance:.2f}"
+                if clearance > 0.40:
+                    continue
+            view.obstacles.append(ob)
+        return super()._guard(view, speed, target, forward)
+
+    def _conflict_constraint(self, msg, ref, rs, speed, target):
+        cap, waiting = super()._conflict_constraint(msg, ref, rs, speed, target)
+        now = float(msg.scene_status.used_time)
+        # 近处人行横道被占用时保持停车，避免绿灯亮起后向行人缓慢挪动。
+        # 预测沿真实右转轨迹进行，灯杆定位使用的直线不参与行人判断。
+        for ob in msg.obstacles:
+            if not is_pedestrian(ob):
+                continue
+            for k in range(11):
+                dt = 0.2 * k
+                ahead, side = ref.nearby(
+                    ob.pos_x + dt * ob.vel_x, ob.pos_y + dt * ob.vel_y, rs
+                )
+                if (
+                    -0.1 <= ahead <= self._half_length(msg) + 4.4
+                    and abs(side) <= msg.main_vehicle.width / 2 + 0.9
+                ):
+                    self._walk_until = now + self.cfg.CLEAR_SECONDS
+                    break
+        if now < self._walk_until and speed < 0.35:
+            return 0.0, True
+        return cap, waiting
+
+    def _pedals(self, msg, speed, target, now, forward, waiting):
+        c = self.longitudinal
+        dist = getattr(self, "_stop_distance", None)
+        signal_only = dist is not None and target >= self._signal_cap - 1e-6
+        if not signal_only or c.last_brake <= 0:
+            self._brake_since = None
+            self._sensitive_brake = False
+        release = self._light_hold or self._walk_hold
+        self._walk_hold = False
+        if (
+            now < self._walk_until
+            and speed < 0.14
+            and target <= 0
+            and forward
+            and not self._urgent
+            and not signal_only
+        ):
+            self._walk_hold = True
+            c.command(speed, 0.0, now, straight=False)
+            c.drive_mode = "right_v31_pedestrian"
+            self.cfg = copy(self.cfg)
+            self.cfg.MAX_BRAKE = 0.014
+            return 0.0, self.cfg.MAX_BRAKE
+        self._light_hold = False
+        if (
+            signal_only
+            and forward
+            and not self._urgent
+            and target <= 0
+            and dist > -1.40
+            and speed < (0.28 if release else 0.14)
+        ):
+            self._light_hold = True
+            c.command(speed, 0.0, now, straight=False)
+            c.drive_mode = "right_v31_hold"
+            self.cfg = copy(self.cfg)
+            self.cfg.MAX_BRAKE = 0.009
+            return 0.0, self.cfg.MAX_BRAKE
+        if getattr(c, "low_gain", False):
+            self._weak_drive = True
+        if self._weak_drive and (c._accel > 4.35 or c.filtered_accel > 4.1):
+            self._weak_drive = False
+        if self._weak_drive:
+            if speed < 0.08 and target <= 0:
+                self._weak_drive = False
+            return super()._pedals(msg, speed, target, now, forward, waiting)
+        # 突然变红时按车头剩余空间分配制动，保留安全控制的紧急制动优先级。
+        if (
+            signal_only
+            and forward
+            and not self._urgent
+            and speed >= 0.08
+            and (target <= 0 or (speed > target + 0.55 and dist < 2.0))
+        ):
+            last = c.last_brake
+            if self._brake_since is None:
+                self._brake_since = now
+            c.command(speed, 0.0, now, straight=False)
+            c.drive_mode = "right_v31_stop"
+            room = max(0.15, dist + self.cfg.STOP_LINE_MARGIN - 0.35 - 0.16 * speed)
+            required = speed**2 / (2 * room)
+            effort = clamp(max(0.032 * speed, required / 32), 0.006, 0.105)
+            if c._accel < -2.7 and (last < 0.08 or required < 2.3):
+                effort = min(effort, max(0.012, last - 0.32 * self._frame_dt))
+            elif c._accel < -1.7:
+                effort = min(effort, max(0.015, last))
+            if speed > 1.5:
+                limit = max(0.046, last + 0.18 * self._frame_dt)
+            else:
+                limit = last + 0.20 * self._frame_dt
+            if now - self._brake_since >= 0.15 and c._accel > -1.3 and required > 1.8:
+                limit = max(limit, last + 0.58 * self._frame_dt)
+                effort = min(0.115, required / 23)
+            if c._accel < -2.85 and last <= 0.075:
+                self._sensitive_brake = True
+            if self._sensitive_brake or now - self._brake_since < 0.115:
+                limit = min(limit, 0.047)
+            return 0.0, min(effort, limit, self.cfg.MAX_BRAKE)
+        if self._urgent or not forward or target <= 0:
+            return c.command(speed, 0.0, now, straight=False)
+        constrained = target < self._dbg["base"] - 1e-6
+        c.clear = (
+            (not waiting or signal_only)
+            and not constrained
+            and self._path_source in ("route", "trajectory")
+        )
+        # 真实放行、无冲突才恢复起步。保留速度差分历史，解除上一帧的制动记忆。
+        if release and c.clear and speed < 0.28 and target >= 1.5:
+            c.last_brake = 0.0
+            c.last_throttle = self.cfg.LAUNCH_PEDAL
+        previous_brake = c.last_brake
+        u, b = c.command(speed, target, now, straight=True)
+        if signal_only and dist < 0.45 and speed > 0.08:
+            u = 0.0
+        if constrained and speed > target:
+            if signal_only and dist > 0.0:
+                limit = min(0.049, previous_brake + 0.13 * self._frame_dt)
+                b = min(limit, max(b, 0.09 * (speed - target)))
+                if c._accel < -1.9:
+                    b = 0.0
+                c.drive_mode = "right_v31_approach"
+                c.last_brake = b
+                return 0.0, b
+            return 0.0, max(b, min(self.cfg.MAX_BRAKE, 0.18 * (speed - target)))
+        return u, b
+
+    def _steer(self, msg, path, ego_s, speed, forward, ego_d, parking):
+        if self._light_hold or self._walk_hold:
+            self.pursuit.last_steering = 0.0
+            return 0.0
+        previous = self.pursuit.last_steering
+        steering = super()._steer(msg, path, ego_s, speed, forward, ego_d, parking)
+        # 极小半径时用前方切线变化提前转向，缓弯维持原跟踪器输出。
+        ref = self._measure_path
+        s = self._measure_s
+        delta = wrap_angle(
+            ref.smooth_heading(s + 2.35) - ref.smooth_heading(max(0.0, s - 0.42))
+        )
+        if forward and abs(delta) > 0.60:
+            turn = clamp((abs(delta) - 0.60) / 0.39, 0.0, 1.0)
+            if delta > 0:
+                steering = min(steering, -turn)
+            else:
+                steering = max(steering, turn)
+        step = self.cfg.STEERING_RATE * 30.0 * self._frame_dt
+        steering = clamp(steering, previous - step, previous + step)
+        self.pursuit.last_steering = steering
+        return steering
 
 
 # ================= 第 21 题  垂直车道泊车  [s21_perpendicular.py] =================
@@ -5466,15 +8830,349 @@ class Scene21(SceneBase):
     NUMBER = 21
     TITLE = "垂直车道泊车"
     KIND = SceneKind.PARK
-    SETTINGS = {
-        "PARK_SPEED": 2.0,
-        "PARK_MIN_RADIUS": 4.3,
-        "PARK_REVERSE_SPEED": 1.2,
-        "PARK_LATCH_DIST": 35.0,
-    }
+    LOG_ALL = True
+    SETTINGS = {"PARK_SPEED": 2.15, "PARK_REVERSE_SPEED": 0.95, "PARK_MIN_RADIUS": 4.65}
 
-    def _plan_parking(self, msg, goal_point):
-        self._park_path = self._parking_path(msg, goal_point)
+    def step(self, msg):
+        vehicle = field(msg, "main_vehicle", "data_main_vehicle")
+        gear = field(vehicle, "gear")
+        self.actual_gear = getattr(gear, "value", gear)
+        return super().step(msg)
+
+    def _lane_debug(self, x, y):
+        return (
+            super()._lane_debug(x, y)
+            + f" 实际挡位={self.actual_gear} 倒车起步等待={self.launch_age:.2f}s"
+        )
+
+    def _plan_parking(self, msg, goal):
+        # 车位中心为原点，u 沿道路，n 指向车位。左右车位使用同一套几何。
+        self._park_target = goal
+        self.heading = ego_yaw(msg)
+        self.u = (math.cos(self.heading), math.sin(self.heading))
+        x, y = self._prev_position
+        dx, dy = goal[0] - x, goal[1] - y
+        self.side = 1 if self.u[0] * dy - self.u[1] * dx > 0 else -1
+        self.n = (-self.side * self.u[1], self.side * self.u[0])
+        self.depth = dx * self.n[0] + dy * self.n[1]
+        # 在本车道内略靠近车位，给倒车时外摆的车头留出空间。
+        self.approach_bias = (
+            clamp((self.depth - 4.9) * 0.45, 0, 0.32) if dx > 12 else 0.0
+        )
+        self.offset = 1.44
+        self.gain = 4.0
+        self.start = self.cfg.PARK_MIN_RADIUS + self.offset
+        self._park_reverse_start = self._world(
+            self.start, -self.depth + self.approach_bias
+        )
+        self._park_final_yaw = wrap_angle(self.heading - self.side * math.pi / 2)
+        self._park_path = Path([(x, y), self._park_reverse_start])
+        self.phase = "approach"
+        self.since = None
+        self.sample = None
+        self.weak = False
+        self.probe = 0.0
+        self.weak_time = 0.0
+        self.last_angle = 0.0
+        self.rolling = 0.0
+        self.launch_age = 0.0
+        self.creep_time = 0.0
+        self.slow_drive = False
+        self.takeup = 0.0
+
+    def _world(self, x, y):
+        return tuple(
+            self._park_target[i] + x * self.u[i] + y * self.n[i] for i in (0, 1)
+        )
+
+    def _local(self):
+        dx, dy = (self._prev_position[i] - self._park_target[i] for i in (0, 1))
+        return dx * self.u[0] + dy * self.u[1], dx * self.n[0] + dy * self.n[1]
+
+    def _reverse_angle(self, x, y, phi):
+        # 根据位移和航向增量估计定位点到后轴的距离及实际转弯半径。
+        if self.sample is None:
+            self.sample = (x, y, phi)
+        px, py, pa = self.sample
+        da = phi - pa
+        if abs(da) > 0.075:
+            mid = (phi + pa) / 2
+            along = -(x - px) * math.cos(mid) + (y - py) * math.sin(mid)
+            lateral = (x - px) * math.sin(mid) + (y - py) * math.cos(mid)
+            if 0.12 < along < 0.85 and da > 0 and abs(self.last_angle) > 0.42:
+                offset = clamp(-lateral / (2 * math.sin(da / 2)), 0.0, 1.8)
+                self.offset += 0.75 * (offset - self.offset)
+                gain = clamp(abs(self.last_angle) * along / da, 3.2, 4.65)
+                self.gain += 0.4 * (gain - self.gain)
+            self.sample = (x, y, phi)
+        # 在后轴参考系中跟踪四分之一圆弧，再沿车位轴线直退。
+        r = clamp(self.switch_x - self.offset, 3.9, 6.2)
+        co, si = math.cos(phi), math.sin(phi)
+        rx, ry = x - self.offset * co, y + self.offset * si
+        arc = clamp(math.atan2(r - rx, r - self.depth - ry), 0, math.pi / 2)
+        length = 1.45
+        angle = min(math.pi / 2, arc + length / r)
+        tx = r * (1 - math.sin(angle))
+        ty = -self.depth + r * (1 - math.cos(angle))
+        if angle >= math.pi / 2:
+            ty += max(0.0, length - r * (math.pi / 2 - arc), ry + length - ty)
+        ax, ay = tx - rx, ty - ry
+        k = 2 * (co * ay + si * ax) / max(0.5, ax * ax + ay * ay)
+        return clamp(-self.side * self.gain * k, -1, 1)
+
+    def _control(self, v, target, now, dt):
+        c = self.longitudinal
+        elapsed = now - c._last_time if c._last_time is not None else 0
+        raw = (v - c._last_speed) / elapsed if elapsed > 0 else None
+        c.sample_accel = raw
+        c.sample_dt = elapsed if elapsed > 0 else None
+        c._last_speed, c._last_time = v, now
+        c.max_abs_accel = max(c.max_abs_accel, abs(raw or 0))
+        a = clamp(raw or 0, -12, 12)
+        c.filtered_accel += (1 - math.exp(-dt / 0.14)) * (a - c.filtered_accel)
+        af = c.filtered_accel
+        c._pedal_model = "park_v34"
+        c.drive_mode = "park_v34_" + self.phase
+        if self._urgent:
+            return 0.0, 1.0
+        if (
+            self.reverse
+            and self.phase in ("shift", "reverse")
+            and self.actual_gear not in (None, GearMode.REVERSE.value)
+        ):
+            c.drive_mode = "park_v34_confirm_reverse"
+            return 0.0, 0.12 if v < 0.03 else 0.035
+        if target <= 0:
+            if v < 0.055:
+                return 0.0, 0.014
+            return 0.0, min(0.18 if self.weak else 0.042, 0.015 + 0.055 * v)
+        # 低响应模型需先用微小油门增量验证，静止时不持续加大油门。
+        if (
+            not self.weak
+            and not self.reverse
+            and v < 0.16
+            and target > 1
+            and now - self.begin < 1.15
+        ):
+            if self.probe > 0:
+                self.probe += dt
+                if self.probe < 0.38 and a < 0.23:
+                    return 0.00455, 0.0
+                self.weak = 0.016 < a - self.probe_a < 0.075 and 0.07 < a < 0.19
+                self.probe = 0
+            elif 0.05 < a < 0.13 and 0.0035 <= c.last_throttle <= 0.0037:
+                self.weak_time += dt
+                if self.weak_time > 0.16:
+                    self.probe = dt
+                    self.probe_a = a
+                    return 0.00455, 0.0
+            else:
+                self.weak_time = 0.0
+        err = target - v
+        if self.weak:
+            if err < -0.035:
+                return 0.0, min(0.18, -err * 0.42)
+            power = (0.13 + 0.22 * v + clamp(2 * err, -0.8, 1.22)) / (
+                18 + 42 * math.exp(-v / 1.6)
+            )
+            return clamp(power, 0.0, c.last_throttle + 0.085 * dt), 0.0
+        if err < -0.045:
+            return 0.0, 0.0 if min(a, af) < -1.55 else min(
+                0.038, c.last_brake + 0.1 * dt, -err * 0.072
+            )
+        if a > 2.2 or af > 1.6:
+            return (0.0002 if err > 0.15 else 0.0), 0.0
+        if self.slow_drive:
+            # 持续蠕行时用速度闭环保持牵引，提前按加速度反馈收油。
+            c.drive_mode = "park_v34_creep"
+            c._assist = True
+            c._still_time = self.launch_age
+            pred = v + 0.22 * max(af, a * 0.6, 0)
+            want = clamp(1.6 * (target - pred), -0.5, 0.48)
+            rate = clamp(0.015 * (want - af), -0.025, 0.0025)
+            pedal = clamp(
+                c.last_throttle + rate * dt, 0, min(0.012, self.cfg.MAX_THROTTLE)
+            )
+            if a > 1.2 or af > 0.9 or pred > target + 0.04:
+                pedal = min(pedal, 0.0036)
+            return pedal, 0.0
+        if self.phase == "reverse" and self.launch_age > 0 and v < 0.10:
+            # 保留低油门接合时间。静止确认后缓慢试探，检测到动力响应马上收油。
+            c._still_time = self.launch_age
+            c._assist = self.launch_age > 3.6
+            c.drive_mode = "park_v34_assist" if c._assist else "park_v34_reverse"
+            level = min(0.004, 0.0036 + max(0, self.launch_age - 1.1) * 0.00045)
+            if c._assist:
+                level = min(0.012, 0.004 + (self.launch_age - 3.6) * 0.0011)
+            self.takeup = max(self.takeup, level - 0.004)
+            if level > 0.0044:
+                level = max(0.0036, level * (1 - 2 * (v + 0.14 * max(0, a))))
+            elif v > 0.025 or a > 0.65 or af > 0.45:
+                level = min(level, max(0.0036, c.last_throttle - dt * 0.005))
+            return min(self.cfg.MAX_THROTTLE, level), 0.0
+        if v < 0.1 and target > 0.16:
+            self.rolling += dt
+            return min(0.004, 0.0036 + max(0, self.rolling - 1.1) * 0.00045), 0.0
+        self.rolling = 0.0
+        # 牵引力出现后平滑退出补偿，防止再次掉回静摩擦区。
+        extra = self.takeup * clamp(1 - v / 0.50, 0, 1) if self.reverse else 0.0
+        if self.reverse and a > 1.35:
+            extra = 0.0
+        pred = v + 0.20 * max(0, af, a * 0.7)
+        if pred > target + 0.035:
+            return (0.0002 if err > 0.15 else 0.0), 0.0
+        want = clamp(1.5 * (target - pred), -0.5, 0.85)
+        rate = clamp(0.009 * (want - af), -0.023, 0.005)
+        pedal = clamp(
+            c.last_throttle + dt * rate,
+            0.0,
+            min(0.009, 0.00395 + extra + 0.00165 * v * v),
+        )
+        return max(0.0002 if err > 0.15 else 0.0, pedal), 0.0
+
+    def _step_valid(self, msg):
+        self._refresh_scene(msg)
+        self._urgent = False
+        self._prev_position = (float(msg.pose_gnss.pos_x), float(msg.pose_gnss.pos_y))
+        now = float(msg.scene_status.used_time)
+        dt = min(0.10, self._frame_dt)
+        v = msg.main_vehicle.speed
+        if self.static.vla_extension is not None:
+            return self._brake()
+        if self._park_path is None:
+            _, goal = self._goal(msg)
+            if not goal:
+                return self._brake()
+            self._plan_parking(msg, goal)
+            self.begin = now
+        x, y = self._local()
+        phi = -self.side * wrap_angle(ego_yaw(msg) - self.heading)
+        self._goal_dist = math.hypot(x, y)
+        self._path_source = "parking"
+        margin = self.start - x if not self.reverse else -y
+        limit = self.cfg.PARK_REVERSE_SPEED if self.reverse else self.cfg.PARK_SPEED
+        target = min(
+            limit, stopping_speed(margin, 0.73, 0.44), max(0.19, 1.05 * margin)
+        )
+        angle = 0.0
+        if self.phase == "approach" and margin <= 0.09:
+            self.phase = "settle"
+        if self.phase == "settle":
+            target = 0.0
+            if v < 0.025:
+                if self.since is None:
+                    self.since = now
+                if now - self.since >= 0.45:
+                    self.reverse = True
+                    self.switch_x = x
+                    self.depth = -y
+                    self.phase = "shift"
+                    self.since = now
+                    self.rolling = 0.0
+                    r = max(3.9, x - self.offset)
+                    pts = [
+                        self._world(
+                            r * (1 - math.sin(i * math.pi / 64))
+                            + self.offset * math.cos(i * math.pi / 64),
+                            -self.depth
+                            + r * (1 - math.cos(i * math.pi / 64))
+                            - self.offset * math.sin(i * math.pi / 64),
+                        )
+                        for i in range(33)
+                    ]
+                    self._park_path = Path(pts + [self._park_target])
+            else:
+                self.since = None
+        if self.reverse:
+            angle = self._reverse_angle(x, y, phi)
+            if self.phase == "shift":
+                target = 0.0
+                if now - self.since >= 0.32:
+                    self.phase = "reverse"
+            elif self.phase == "reverse" and -y <= 0.095:
+                self.phase = "finish"
+                self.since = now
+            if self.phase == "finish":
+                if v >= 0.025:
+                    self.since = now
+                target = 0.0
+                if (
+                    v < 0.025
+                    and now - self.since >= 0.35
+                    and abs(y) < 0.35
+                    and abs(x) < 0.35
+                    and abs(phi - math.pi / 2) < math.radians(7)
+                ):
+                    self.phase = "park"
+                    self.hold_start = now
+            if self.phase == "park":
+                target = 0.0
+                angle = 0.0
+                if v > 0.055:
+                    self.hold_start = None
+                elif self.hold_start is None:
+                    self.hold_start = now
+        else:
+            angle = self.side * clamp(
+                0.36 * (y + self.depth - self.approach_bias) - 1.8 * phi, -0.065, 0.065
+            )
+
+        path = self._park_path
+        s, d, _ = path.project(*self._prev_position)
+        self._dbg = {"goal": target}
+        target, wait = self._conflict_constraint(msg, path, s, v, target)
+        self._dbg["yield"] = target
+        target, _ = self._guard(msg, v, target, not self.reverse)
+        if self._urgent:
+            target = 0.0
+        # 判断真正的停滞，不能因等待避障、换挡或短暂的车速噪声累计补油。
+        ready = (
+            self.phase == "reverse"
+            and not self._urgent
+            and not wait
+            and self.actual_gear in (None, GearMode.REVERSE.value)
+            and target >= 0.16
+            and target >= self._dbg["goal"] - 1e-6
+            and (msg.main_vehicle.brake or 0) < 0.005
+        )
+        if not ready:
+            self.launch_age = self.creep_time = self.takeup = 0.0
+            self.slow_drive = False
+        elif v >= 0.10:
+            self.launch_age = self.creep_time = 0.0
+            if v >= 0.5:
+                self.takeup = 0.0
+        else:
+            # 挪动几厘米仍可能是低速蠕行，不能据此撤销起步补偿。
+            self.launch_age += dt
+            if self.launch_age > 4.5 and v >= 0.012:
+                self.creep_time += dt
+            else:
+                self.creep_time = max(0.0, self.creep_time - dt)
+            if self.creep_time >= 0.35:
+                self.slow_drive = True
+            if self.launch_age > 2.5 and not self.slow_drive and v < 0.025:
+                angle *= 1 - 0.75 * clamp((self.launch_age - 2.5) / 0.7, 0, 1)
+        self.last_angle = clamp(
+            angle, self.last_angle - 3.2 * dt, self.last_angle + 3.2 * dt
+        )
+        self.longitudinal._assist = False
+        self.longitudinal._still_time = 0.0
+        self._last_target = target
+        self._dbg["safety"] = target
+        throttle, brake = self._control(v, target, now, dt)
+        gear = GearMode.REVERSE if self.reverse else GearMode.DRIVE
+        if self.phase == "park":
+            gear = GearMode.PARKING
+            throttle, brake = 0.0, 1.0
+        self.longitudinal.last_throttle = throttle
+        self.longitudinal.last_brake = brake
+        cmd = VehicleControl(
+            gear=gear, throttle=throttle, brake=brake, steering=self.last_angle
+        )
+        if self.cfg.LOG_INTERVAL > 0:
+            self._log(msg, path, s, d, v, target, self.phase == "park", cmd)
+        return cmd
 
 
 # ================= 第 22 题  平行车道泊车  [s22_parallel.py] =================
@@ -5482,15 +9180,371 @@ class Scene22(SceneBase):
     NUMBER = 22
     TITLE = "平行车道泊车"
     KIND = SceneKind.PARK
+    LOG_ALL = True
     SETTINGS = {
-        "PARK_SPEED": 2.0,
-        "PARK_PARALLEL_MIN_RADIUS": 4.95,
-        "PARK_PARALLEL_CLEARANCE": 0.15,
-        "PARK_REVERSE_SPEED": 1.2,
+        "PARK_SPEED": 2.15,
+        "PARK_REVERSE_SPEED": 0.95,
+        "PARK_PARALLEL_MIN_RADIUS": 4.55,
     }
 
-    def _plan_parking(self, msg, goal_point):
-        self._park_path = self._parallel_path(msg, goal_point)
+    def step(self, msg):
+        vehicle = field(msg, "main_vehicle", "data_main_vehicle")
+        gear = field(vehicle, "gear")
+        self.actual_gear = getattr(gear, "value", gear)
+        return super().step(msg)
+
+    def _lane_debug(self, x, y):
+        return (
+            super()._lane_debug(x, y)
+            + f" 实际挡位={self.actual_gear} 倒车起步等待={self.launch_age:.2f}s"
+        )
+
+    def _plan_parking(self, msg, goal):
+        # 车位中心为原点，u 沿道路，n 指向车位。左右车位使用同一套几何。
+        self._park_target = goal
+        self.heading = ego_yaw(msg)
+        self.u = (math.cos(self.heading), math.sin(self.heading))
+        x, y = self._prev_position
+        dx, dy = goal[0] - x, goal[1] - y
+        self.side = 1 if self.u[0] * dy - self.u[1] * dx > 0 else -1
+        self.n = (-self.side * self.u[1], self.side * self.u[0])
+        self.depth = dx * self.n[0] + dy * self.n[1]
+        self.depth = max(0.2, self.depth)
+        self.offset = 1.44
+        self.gain = 4.0
+        self.end_x = -0.81
+        self.start = self.end_x + math.sqrt(
+            max(1.0, 4 * self.cfg.PARK_PARALLEL_MIN_RADIUS * self.depth - self.depth**2)
+        )
+        self._park_reverse_start = self._world(self.start, -self.depth)
+        self._park_final_yaw = self.heading
+        self._park_path = Path([(x, y), self._park_reverse_start])
+        self.phase = "approach"
+        self.since = None
+        self.sample = None
+        self.weak = False
+        self.probe = 0.0
+        self.weak_time = 0.0
+        self.last_angle = 0.0
+        self.rolling = 0.0
+        self.launch_age = 0.0
+        self.creep_time = 0.0
+        self.slow_drive = False
+        self.takeup = 0.0
+
+    def _world(self, x, y):
+        return tuple(
+            self._park_target[i] + x * self.u[i] + y * self.n[i] for i in (0, 1)
+        )
+
+    def _local(self):
+        dx, dy = (self._prev_position[i] - self._park_target[i] for i in (0, 1))
+        return dx * self.u[0] + dy * self.u[1], dx * self.n[0] + dy * self.n[1]
+
+    def _reverse_angle(self, x, y, phi):
+        # 根据位移和航向增量估计定位点到后轴的距离及实际转弯半径。
+        if self.sample is None:
+            self.sample = (x, y, phi)
+        px, py, pa = self.sample
+        da = phi - pa
+        if abs(da) > 0.075:
+            mid = (phi + pa) / 2
+            along = -(x - px) * math.cos(mid) + (y - py) * math.sin(mid)
+            lateral = (x - px) * math.sin(mid) + (y - py) * math.cos(mid)
+            if 0.12 < along < 0.85 and da > 0 and abs(self.last_angle) > 0.42:
+                offset = clamp(-lateral / (2 * math.sin(da / 2)), 0.0, 1.8)
+                self.offset += 0.75 * (offset - self.offset)
+                gain = clamp(abs(self.last_angle) * along / da, 3.2, 4.65)
+                self.gain += 0.4 * (gain - self.gain)
+            self.sample = (x, y, phi)
+        # 后轴沿两段反向圆弧退入平行车位，末段沿车位轴线延伸。
+        co, si = math.cos(phi), math.sin(phi)
+        rx, ry = x + self.offset * (1 - co), y + self.offset * si
+        tx = rx - 1.12
+        ty = self._curve(tx)
+        ax, ay = tx - rx, ty - ry
+        k = 2 * (co * ay + si * ax) / max(0.45, ax * ax + ay * ay)
+        return clamp(-self.side * self.gain * k, -1, 1)
+
+    def _curve(self, x):
+        span = max(0.1, self.switch_x - self.end_x)
+        r = (span**2 + self.depth**2) / (4 * self.depth)
+        z = clamp(x - self.end_x, 0, span)
+        rise = r - math.sqrt(max(0, r * r - min(z, span - z) ** 2))
+        return -rise if z < span / 2 else rise - self.depth
+
+    def _control(self, v, target, now, dt):
+        c = self.longitudinal
+        elapsed = now - c._last_time if c._last_time is not None else 0
+        raw = (v - c._last_speed) / elapsed if elapsed > 0 else None
+        c.sample_accel = raw
+        c.sample_dt = elapsed if elapsed > 0 else None
+        c._last_speed, c._last_time = v, now
+        c.max_abs_accel = max(c.max_abs_accel, abs(raw or 0))
+        a = clamp(raw or 0, -12, 12)
+        c.filtered_accel += (1 - math.exp(-dt / 0.14)) * (a - c.filtered_accel)
+        af = c.filtered_accel
+        c._pedal_model = "park_v35"
+        c.drive_mode = "park_v35_" + self.phase
+        if self._urgent:
+            return 0.0, 1.0
+        if (
+            self.reverse
+            and self.phase in ("shift", "reverse")
+            and self.actual_gear not in (None, GearMode.REVERSE.value)
+        ):
+            c.drive_mode = "park_v35_confirm_reverse"
+            return 0.0, 0.12 if v < 0.03 else 0.035
+        if target <= 0:
+            if v < 0.055:
+                return 0.0, 0.014
+            return 0.0, min(0.18 if self.weak else 0.042, 0.015 + 0.055 * v)
+        # 低响应模型需先用微小油门增量验证，静止时不持续加大油门。
+        if (
+            not self.weak
+            and not self.reverse
+            and v < 0.16
+            and target > 1
+            and now - self.begin < 1.15
+        ):
+            if self.probe > 0:
+                self.probe += dt
+                if self.probe < 0.38 and a < 0.23:
+                    return 0.00455, 0.0
+                self.weak = 0.016 < a - self.probe_a < 0.075 and 0.07 < a < 0.19
+                self.probe = 0
+            elif 0.05 < a < 0.13 and 0.0035 <= c.last_throttle <= 0.0037:
+                self.weak_time += dt
+                if self.weak_time > 0.16:
+                    self.probe = dt
+                    self.probe_a = a
+                    return 0.00455, 0.0
+            else:
+                self.weak_time = 0.0
+        err = target - v
+        if self.weak:
+            if err < -0.035:
+                return 0.0, min(0.18, -err * 0.42)
+            power = (0.13 + 0.22 * v + clamp(2 * err, -0.8, 1.22)) / (
+                18 + 42 * math.exp(-v / 1.6)
+            )
+            return clamp(power, 0.0, c.last_throttle + 0.085 * dt), 0.0
+        if err < -0.045:
+            return 0.0, 0.0 if min(a, af) < -1.55 else min(
+                0.038, c.last_brake + 0.1 * dt, -err * 0.072
+            )
+        if a > 2.2 or af > 1.6:
+            return (0.0002 if err > 0.15 else 0.0), 0.0
+        if self.slow_drive:
+            # 持续蠕行时用速度闭环保持牵引，提前按加速度反馈收油。
+            c.drive_mode = "park_v35_creep"
+            c._assist = True
+            c._still_time = self.launch_age
+            pred = v + 0.22 * max(af, a * 0.6, 0)
+            want = clamp(1.6 * (target - pred), -0.5, 0.48)
+            rate = clamp(0.015 * (want - af), -0.025, 0.0025)
+            pedal = clamp(
+                c.last_throttle + rate * dt, 0, min(0.012, self.cfg.MAX_THROTTLE)
+            )
+            if a > 1.2 or af > 0.9 or pred > target + 0.04:
+                pedal = min(pedal, 0.0036)
+            return pedal, 0.0
+        if self.phase == "reverse" and self.launch_age > 0 and v < 0.10:
+            # 保留低油门接合时间。静止确认后缓慢试探，检测到动力响应马上收油。
+            c._still_time = self.launch_age
+            c._assist = self.launch_age > 3.6
+            c.drive_mode = "park_v35_assist" if c._assist else "park_v35_reverse"
+            level = min(0.004, 0.0036 + max(0, self.launch_age - 1.1) * 0.00045)
+            if c._assist:
+                level = min(0.012, 0.004 + (self.launch_age - 3.6) * 0.0011)
+            self.takeup = max(self.takeup, level - 0.004)
+            if level > 0.0044:
+                level = max(0.0036, level * (1 - 2 * (v + 0.14 * max(0, a))))
+            elif v > 0.025 or a > 0.65 or af > 0.45:
+                level = min(level, max(0.0036, c.last_throttle - dt * 0.005))
+            return min(self.cfg.MAX_THROTTLE, level), 0.0
+        if v < 0.1 and target > 0.16:
+            self.rolling += dt
+            return min(0.004, 0.0036 + max(0, self.rolling - 1.1) * 0.00045), 0.0
+        self.rolling = 0.0
+        # 牵引力出现后平滑退出补偿，防止再次掉回静摩擦区。
+        extra = self.takeup * clamp(1 - v / 0.50, 0, 1) if self.reverse else 0.0
+        if self.reverse and a > 1.35:
+            extra = 0.0
+        pred = v + 0.20 * max(0, af, a * 0.7)
+        if pred > target + 0.035:
+            return (0.0002 if err > 0.15 else 0.0), 0.0
+        want = clamp(1.5 * (target - pred), -0.5, 0.85)
+        rate = clamp(0.009 * (want - af), -0.023, 0.005)
+        pedal = clamp(
+            c.last_throttle + dt * rate,
+            0.0,
+            min(0.009, 0.00395 + extra + 0.00165 * v * v),
+        )
+        return max(0.0002 if err > 0.15 else 0.0, pedal), 0.0
+
+    def _step_valid(self, msg):
+        self._refresh_scene(msg)
+        self._urgent = False
+        self._prev_position = (float(msg.pose_gnss.pos_x), float(msg.pose_gnss.pos_y))
+        now = float(msg.scene_status.used_time)
+        dt = min(0.10, self._frame_dt)
+        v = msg.main_vehicle.speed
+        if self.static.vla_extension is not None:
+            return self._brake()
+        if self._park_path is None:
+            _, goal = self._goal(msg)
+            if not goal:
+                return self._brake()
+            self._plan_parking(msg, goal)
+            self.begin = now
+        x, y = self._local()
+        phi = -self.side * wrap_angle(ego_yaw(msg) - self.heading)
+        self._goal_dist = math.hypot(x, y)
+        self._path_source = "parking"
+        margin = self.start - x if not self.reverse else x - self.end_x
+        limit = self.cfg.PARK_REVERSE_SPEED if self.reverse else self.cfg.PARK_SPEED
+        target = min(
+            limit, stopping_speed(margin, 0.73, 0.44), max(0.19, 1.05 * margin)
+        )
+        angle = 0.0
+        if self.phase == "approach" and margin <= 0.09:
+            self.phase = "settle"
+        if self.phase == "settle":
+            target = 0.0
+            if v < 0.025:
+                if self.since is None:
+                    self.since = now
+                if now - self.since >= 0.30:
+                    self.reverse = True
+                    self.switch_x = x
+                    self.depth = -y
+                    self.phase = "shift"
+                    self.since = now
+                    self.rolling = 0.0
+                    self.depth = max(0.2, self.depth)
+                    pts = []
+                    for i in range(41):
+                        along = x + (self.end_x - x) * i / 40
+                        pts.append(self._world(along, self._curve(along)))
+                    self._park_path = Path(pts)
+            else:
+                self.since = None
+        if self.reverse:
+            angle = self._reverse_angle(x, y, phi)
+            if self.phase == "shift":
+                target = 0.0
+                if now - self.since >= 0.32:
+                    self.phase = "reverse"
+            elif self.phase == "reverse" and margin <= 0.095:
+                self.phase = "finish"
+                self.since = now
+            if self.phase == "finish":
+                if v >= 0.025:
+                    self.since = now
+                target = 0.0
+                if (
+                    v < 0.025
+                    and now - self.since >= 0.35
+                    and abs(y) < 0.35
+                    and abs(x) < 1.1
+                    and abs(phi) < math.radians(7)
+                ):
+                    self.reverse = False
+                    self.phase = "center"
+                    self.since = now
+                    self.rolling = 0.0
+                    self._park_path = Path([self._prev_position, self._park_target])
+        elif self.phase == "approach":
+            angle = self.side * clamp(
+                0.36 * (y + self.depth) - 1.8 * phi, -0.065, 0.065
+            )
+        # 留出车头转入空间，倒车停稳后挂前进挡，低速回到车位中心。
+        if self.phase == "center":
+            angle = clamp(-self.side * 6.5 * phi, -0.45, 0.45)
+            target = 0.0
+            if self.actual_gear not in (None, GearMode.DRIVE.value):
+                self.since = now
+            elif now - self.since >= 0.35:
+                target = min(0.45, max(0.16, -x * 0.95))
+                if x >= -0.11:
+                    self.phase = "settle_center"
+                    self.since = now
+        if self.phase == "settle_center":
+            target = angle = 0.0
+            if v >= 0.025:
+                self.since = now
+            elif (
+                now - self.since >= 0.35
+                and abs(x) < 0.35
+                and abs(y) < 0.35
+                and abs(phi) < math.radians(7)
+            ):
+                self.phase = "park"
+                self.hold_start = now
+        if self.phase == "park":
+            target = angle = 0.0
+            if v > 0.055:
+                self.hold_start = None
+            elif self.hold_start is None:
+                self.hold_start = now
+
+        path = self._park_path
+        s, d, _ = path.project(*self._prev_position)
+        self._dbg = {"goal": target}
+        target, wait = self._conflict_constraint(msg, path, s, v, target)
+        self._dbg["yield"] = target
+        target, _ = self._guard(msg, v, target, not self.reverse)
+        if self._urgent:
+            target = 0.0
+        # 判断真正的停滞，不能因等待避障、换挡或短暂的车速噪声累计补油。
+        ready = (
+            self.phase == "reverse"
+            and not self._urgent
+            and not wait
+            and self.actual_gear in (None, GearMode.REVERSE.value)
+            and target >= 0.16
+            and target >= self._dbg["goal"] - 1e-6
+            and (msg.main_vehicle.brake or 0) < 0.005
+        )
+        if not ready:
+            self.launch_age = self.creep_time = self.takeup = 0.0
+            self.slow_drive = False
+        elif v >= 0.10:
+            self.launch_age = self.creep_time = 0.0
+            if v >= 0.5:
+                self.takeup = 0.0
+        else:
+            # 挪动几厘米仍可能是低速蠕行，不能据此撤销起步补偿。
+            self.launch_age += dt
+            if self.launch_age > 4.5 and v >= 0.012:
+                self.creep_time += dt
+            else:
+                self.creep_time = max(0.0, self.creep_time - dt)
+            if self.creep_time >= 0.35:
+                self.slow_drive = True
+            if self.launch_age > 2.5 and not self.slow_drive and v < 0.025:
+                angle *= 1 - 0.75 * clamp((self.launch_age - 2.5) / 0.7, 0, 1)
+        self.last_angle = clamp(
+            angle, self.last_angle - 3.2 * dt, self.last_angle + 3.2 * dt
+        )
+        self.longitudinal._assist = False
+        self.longitudinal._still_time = 0.0
+        self._last_target = target
+        self._dbg["safety"] = target
+        throttle, brake = self._control(v, target, now, dt)
+        gear = GearMode.REVERSE if self.reverse else GearMode.DRIVE
+        if self.phase == "park":
+            gear = GearMode.PARKING
+            throttle, brake = 0.0, 1.0
+        self.longitudinal.last_throttle = throttle
+        self.longitudinal.last_brake = brake
+        cmd = VehicleControl(
+            gear=gear, throttle=throttle, brake=brake, steering=self.last_angle
+        )
+        if self.cfg.LOG_INTERVAL > 0:
+            self._log(msg, path, s, d, v, target, self.phase == "park", cmd)
+        return cmd
 
 
 # ================= 第 23 题  异形车道泊车  [s23_angled.py] =================
@@ -5498,17 +9552,395 @@ class Scene23(SceneBase):
     NUMBER = 23
     TITLE = "异形车道泊车"
     KIND = SceneKind.PARK
-    SETTINGS = {
-        "PARK_SPEED": 2.0,
-        "PARK_ANGLED_RADIUS": 5.0,
-        "PARK_ANGLED_LEAD": 3.3,
-        "PARK_ANGLED_STEER_BOOST": 1.30,
-    }
+    LOG_ALL = True
+    SETTINGS = {"PARK_SPEED": 2.15, "PARK_REVERSE_SPEED": 0.95, "PARK_MIN_RADIUS": 4.65}
 
-    def _plan_parking(self, msg, goal_point):
-        self._park_path = self._angled_park_path(msg, goal_point)
+    def step(self, msg):
+        vehicle = field(msg, "main_vehicle", "data_main_vehicle")
+        gear = field(vehicle, "gear")
+        self.actual_gear = getattr(gear, "value", gear)
+        return super().step(msg)
+
+    def _lane_debug(self, x, y):
+        return (
+            super()._lane_debug(x, y)
+            + f" 实际挡位={self.actual_gear} 倒车起步等待={self.launch_age:.2f}s"
+        )
+
+    def _plan_parking(self, msg, goal):
+        # 车位中心为原点，u 沿道路，n 指向车位。左右车位使用同一套几何。
+        self._park_target = goal
+        self.heading = ego_yaw(msg)
+        self.u = (math.cos(self.heading), math.sin(self.heading))
+        x, y = self._prev_position
+        dx, dy = goal[0] - x, goal[1] - y
+        self.side = 1 if self.u[0] * dy - self.u[1] * dx > 0 else -1
+        self.n = (-self.side * self.u[1], self.side * self.u[0])
+        self.depth = dx * self.n[0] + dy * self.n[1]
+        self.depth = clamp(self.depth, 6.45, 7.2)
+        self.offset = 1.44
+        self.gain = 4.0
+        self._park_angled = True
+        self.has_slot = False
+        self.turn = math.radians(69)
+        self.origin = self._prev_position
+        self._update_slot(msg)
+        self.phase = "approach"
+        self.since = None
+        self.sample = None
+        self.weak = False
+        self.probe = 0.0
+        self.weak_time = 0.0
+        self.last_angle = 0.0
+        self.rolling = 0.0
+        self.launch_age = 0.0
+        self.creep_time = 0.0
+        self.slow_drive = False
+        self.takeup = 0.0
+
+    def _update_slot(self, msg):
+        # 优先采用目标车位的轴向。标线尚不可见时参考同排静止车辆。
+        best = math.inf
+        for ob in msg.obstacles:
+            d = math.dist((ob.pos_x, ob.pos_y), self._park_target)
+            slot = ob.type == ObstacleType.PARKING_SLOT and d < 1.5
+            if not slot and not (
+                is_vehicle(ob) and d < 4 and math.hypot(ob.vel_x, ob.vel_y) < 0.25
+            ):
+                continue
+            a = (-self.side * (-math.radians(ob.ori_z) - self.heading)) % math.pi
+            if not math.radians(38) < a < math.radians(127):
+                continue
+            score = d if slot else d + 5
+            if score < best:
+                self.turn = a
+                self.has_slot = slot
+                best = score
+        self._park_final_yaw = wrap_angle(self.heading - self.side * self.turn)
+        self.start = (
+            self.offset
+            + self.cfg.PARK_MIN_RADIUS * math.tan(self.turn / 2)
+            + self.depth / math.tan(self.turn)
+        )
+        self._park_reverse_start = self._world(self.start, -self.depth)
+        self._park_path = Path([self.origin, self._park_reverse_start])
+
+    def _world(self, x, y):
+        return tuple(
+            self._park_target[i] + x * self.u[i] + y * self.n[i] for i in (0, 1)
+        )
+
+    def _local(self):
+        dx, dy = (self._prev_position[i] - self._park_target[i] for i in (0, 1))
+        return dx * self.u[0] + dy * self.u[1], dx * self.n[0] + dy * self.n[1]
+
+    def _reverse_angle(self, x, y, phi):
+        # 根据位移和航向增量估计定位点到后轴的距离及实际转弯半径。
+        if self.sample is None:
+            self.sample = (x, y, phi)
+        px, py, pa = self.sample
+        da = phi - pa
+        if abs(da) > 0.075:
+            mid = (phi + pa) / 2
+            along = -(x - px) * math.cos(mid) + (y - py) * math.sin(mid)
+            lateral = (x - px) * math.sin(mid) + (y - py) * math.cos(mid)
+            if 0.12 < along < 0.85 and da > 0 and abs(self.last_angle) > 0.42:
+                offset = clamp(-lateral / (2 * math.sin(da / 2)), 0.0, 1.8)
+                self.offset += 0.75 * (offset - self.offset)
+                gain = clamp(abs(self.last_angle) * along / da, 3.2, 4.65)
+                self.gain += 0.4 * (gain - self.gain)
+            self.sample = (x, y, phi)
+        # 后轴圆弧与目标车位轴线相切，按实测停稳位置更新半径。
+        r = self._radius()
+        co, si = math.cos(phi), math.sin(phi)
+        rx, ry = x - self.offset * co, y + self.offset * si
+        sx = self.switch_x - self.offset
+        arc = clamp(math.atan2(sx - rx, r - self.depth - ry), 0, self.turn)
+        length = 1.25
+        angle = min(self.turn, arc + length / r)
+        tx, ty = sx - r * math.sin(angle), -self.depth + r * (1 - math.cos(angle))
+        if angle >= self.turn:
+            c, t = math.cos(angle), math.sin(angle)
+            extra = max(
+                0.0,
+                length - r * (self.turn - arc),
+                (tx - rx) * c + (ry - ty) * t + length,
+            )
+            tx -= extra * c
+            ty += extra * t
+        ax, ay = tx - rx, ty - ry
+        k = 2 * (co * ay + si * ax) / max(0.5, ax * ax + ay * ay)
+        return clamp(-self.side * self.gain * k, -1, 1)
+
+    def _radius(self):
+        return clamp(
+            (self.switch_x - self.offset - self.depth / math.tan(self.turn))
+            / math.tan(self.turn / 2),
+            3.7,
+            6.7,
+        )
+
+    def _control(self, v, target, now, dt):
+        c = self.longitudinal
+        elapsed = now - c._last_time if c._last_time is not None else 0
+        raw = (v - c._last_speed) / elapsed if elapsed > 0 else None
+        c.sample_accel = raw
+        c.sample_dt = elapsed if elapsed > 0 else None
+        c._last_speed, c._last_time = v, now
+        c.max_abs_accel = max(c.max_abs_accel, abs(raw or 0))
+        a = clamp(raw or 0, -12, 12)
+        c.filtered_accel += (1 - math.exp(-dt / 0.14)) * (a - c.filtered_accel)
+        af = c.filtered_accel
+        c._pedal_model = "park_v36"
+        c.drive_mode = "park_v36_" + self.phase
+        if self._urgent:
+            return 0.0, 1.0
+        if (
+            self.reverse
+            and self.phase in ("shift", "reverse")
+            and self.actual_gear not in (None, GearMode.REVERSE.value)
+        ):
+            c.drive_mode = "park_v36_confirm_reverse"
+            return 0.0, 0.12 if v < 0.03 else 0.035
+        if target <= 0:
+            if v < 0.055:
+                return 0.0, 0.014
+            return 0.0, min(0.18 if self.weak else 0.042, 0.015 + 0.055 * v)
+        # 低响应模型需先用微小油门增量验证，静止时不持续加大油门。
+        if (
+            not self.weak
+            and not self.reverse
+            and v < 0.16
+            and target > 1
+            and now - self.begin < 1.15
+        ):
+            if self.probe > 0:
+                self.probe += dt
+                if self.probe < 0.38 and a < 0.23:
+                    return 0.00455, 0.0
+                self.weak = 0.016 < a - self.probe_a < 0.075 and 0.07 < a < 0.19
+                self.probe = 0
+            elif 0.05 < a < 0.13 and 0.0035 <= c.last_throttle <= 0.0037:
+                self.weak_time += dt
+                if self.weak_time > 0.16:
+                    self.probe = dt
+                    self.probe_a = a
+                    return 0.00455, 0.0
+            else:
+                self.weak_time = 0.0
+        err = target - v
+        if self.weak:
+            if err < -0.035:
+                return 0.0, min(0.18, -err * 0.42)
+            power = (0.13 + 0.22 * v + clamp(2 * err, -0.8, 1.22)) / (
+                18 + 42 * math.exp(-v / 1.6)
+            )
+            return clamp(power, 0.0, c.last_throttle + 0.085 * dt), 0.0
+        if err < -0.045:
+            return 0.0, 0.0 if min(a, af) < -1.55 else min(
+                0.038, c.last_brake + 0.1 * dt, -err * 0.072
+            )
+        if a > 2.2 or af > 1.6:
+            return (0.0002 if err > 0.15 else 0.0), 0.0
+        if self.slow_drive:
+            # 持续蠕行时用速度闭环保持牵引，提前按加速度反馈收油。
+            c.drive_mode = "park_v36_creep"
+            c._assist = True
+            c._still_time = self.launch_age
+            pred = v + 0.22 * max(af, a * 0.6, 0)
+            want = clamp(1.6 * (target - pred), -0.5, 0.48)
+            rate = clamp(0.015 * (want - af), -0.025, 0.0025)
+            pedal = clamp(
+                c.last_throttle + rate * dt, 0, min(0.012, self.cfg.MAX_THROTTLE)
+            )
+            if a > 1.2 or af > 0.9 or pred > target + 0.04:
+                pedal = min(pedal, 0.0036)
+            return pedal, 0.0
+        if self.phase == "reverse" and self.launch_age > 0 and v < 0.10:
+            # 保留低油门接合时间。静止确认后缓慢试探，检测到动力响应马上收油。
+            c._still_time = self.launch_age
+            c._assist = self.launch_age > 3.6
+            c.drive_mode = "park_v36_assist" if c._assist else "park_v36_reverse"
+            level = min(0.004, 0.0036 + max(0, self.launch_age - 1.1) * 0.00045)
+            if c._assist:
+                level = min(0.012, 0.004 + (self.launch_age - 3.6) * 0.0011)
+            self.takeup = max(self.takeup, level - 0.004)
+            if level > 0.0044:
+                level = max(0.0036, level * (1 - 2 * (v + 0.14 * max(0, a))))
+            elif v > 0.025 or a > 0.65 or af > 0.45:
+                level = min(level, max(0.0036, c.last_throttle - dt * 0.005))
+            return min(self.cfg.MAX_THROTTLE, level), 0.0
+        if v < 0.1 and target > 0.16:
+            self.rolling += dt
+            return min(0.004, 0.0036 + max(0, self.rolling - 1.1) * 0.00045), 0.0
+        self.rolling = 0.0
+        # 牵引力出现后平滑退出补偿，防止再次掉回静摩擦区。
+        extra = self.takeup * clamp(1 - v / 0.50, 0, 1) if self.reverse else 0.0
+        if self.reverse and a > 1.35:
+            extra = 0.0
+        pred = v + 0.20 * max(0, af, a * 0.7)
+        if pred > target + 0.035:
+            return (0.0002 if err > 0.15 else 0.0), 0.0
+        want = clamp(1.5 * (target - pred), -0.5, 0.85)
+        rate = clamp(0.009 * (want - af), -0.023, 0.005)
+        pedal = clamp(
+            c.last_throttle + dt * rate,
+            0.0,
+            min(0.009, 0.00395 + extra + 0.00165 * v * v),
+        )
+        return max(0.0002 if err > 0.15 else 0.0, pedal), 0.0
+
+    def _step_valid(self, msg):
+        self._refresh_scene(msg)
+        self._urgent = False
+        self._prev_position = (float(msg.pose_gnss.pos_x), float(msg.pose_gnss.pos_y))
+        now = float(msg.scene_status.used_time)
+        dt = min(0.10, self._frame_dt)
+        v = msg.main_vehicle.speed
+        if self.static.vla_extension is not None:
+            return self._brake()
         if self._park_path is None:
-            self._park_path = self._parallel_path(msg, goal_point)
+            _, goal = self._goal(msg)
+            if not goal:
+                return self._brake()
+            self._plan_parking(msg, goal)
+            self.begin = now
+        if self.phase == "approach" and not self.has_slot:
+            self._update_slot(msg)
+        x, y = self._local()
+        phi = -self.side * wrap_angle(ego_yaw(msg) - self.heading)
+        self._goal_dist = math.hypot(x, y)
+        self._path_source = "parking"
+        margin = (
+            self.start - x
+            if not self.reverse
+            else x * math.cos(self.turn) - y * math.sin(self.turn)
+        )
+        limit = self.cfg.PARK_REVERSE_SPEED if self.reverse else self.cfg.PARK_SPEED
+        target = min(
+            limit, stopping_speed(margin, 0.73, 0.44), max(0.19, 1.05 * margin)
+        )
+        angle = 0.0
+        if self.phase == "approach" and margin <= 0.09:
+            self.phase = "settle"
+        if self.phase == "settle":
+            target = 0.0
+            if v < 0.025:
+                if self.since is None:
+                    self.since = now
+                if now - self.since >= 0.45:
+                    self.reverse = True
+                    self.switch_x = x
+                    self.depth = -y
+                    self.phase = "shift"
+                    self.since = now
+                    self.rolling = 0.0
+                    r = self._radius()
+                    pts = [
+                        self._world(
+                            x
+                            - self.offset
+                            - r * math.sin(a)
+                            + self.offset * math.cos(a),
+                            -self.depth
+                            + r * (1 - math.cos(a))
+                            - self.offset * math.sin(a),
+                        )
+                        for a in (self.turn * i / 32 for i in range(33))
+                    ]
+                    self._park_path = Path(pts + [self._park_target])
+            else:
+                self.since = None
+        if self.reverse:
+            angle = self._reverse_angle(x, y, phi)
+            if self.phase == "shift":
+                target = 0.0
+                if now - self.since >= 0.32:
+                    self.phase = "reverse"
+            elif self.phase == "reverse" and margin <= 0.095:
+                self.phase = "finish"
+                self.since = now
+            if self.phase == "finish":
+                if v >= 0.025:
+                    self.since = now
+                target = 0.0
+                if (
+                    v < 0.025
+                    and now - self.since >= 0.35
+                    and abs(y) < 0.35
+                    and abs(x) < 0.35
+                    and abs(phi - self.turn) < math.radians(7)
+                ):
+                    self.phase = "park"
+                    self.hold_start = now
+            if self.phase == "park":
+                target = 0.0
+                angle = 0.0
+                if v > 0.055:
+                    self.hold_start = None
+                elif self.hold_start is None:
+                    self.hold_start = now
+        else:
+            angle = self.side * clamp(
+                1.65 * (clamp(0.19 * (y + self.depth), -0.22, 0.22) - phi), -0.32, 0.32
+            )
+
+        path = self._park_path
+        s, d, _ = path.project(*self._prev_position)
+        self._dbg = {"goal": target}
+        target, wait = self._conflict_constraint(msg, path, s, v, target)
+        self._dbg["yield"] = target
+        target, _ = self._guard(msg, v, target, not self.reverse)
+        if self._urgent:
+            target = 0.0
+        # 判断真正的停滞，不能因等待避障、换挡或短暂的车速噪声累计补油。
+        ready = (
+            self.phase == "reverse"
+            and not self._urgent
+            and not wait
+            and self.actual_gear in (None, GearMode.REVERSE.value)
+            and target >= 0.16
+            and target >= self._dbg["goal"] - 1e-6
+            and (msg.main_vehicle.brake or 0) < 0.005
+        )
+        if not ready:
+            self.launch_age = self.creep_time = self.takeup = 0.0
+            self.slow_drive = False
+        elif v >= 0.10:
+            self.launch_age = self.creep_time = 0.0
+            if v >= 0.5:
+                self.takeup = 0.0
+        else:
+            # 挪动几厘米仍可能是低速蠕行，不能据此撤销起步补偿。
+            self.launch_age += dt
+            if self.launch_age > 4.5 and v >= 0.012:
+                self.creep_time += dt
+            else:
+                self.creep_time = max(0.0, self.creep_time - dt)
+            if self.creep_time >= 0.35:
+                self.slow_drive = True
+            if self.launch_age > 2.5 and not self.slow_drive and v < 0.025:
+                angle *= 1 - 0.75 * clamp((self.launch_age - 2.5) / 0.7, 0, 1)
+        self.last_angle = clamp(
+            angle, self.last_angle - 3.2 * dt, self.last_angle + 3.2 * dt
+        )
+        self.longitudinal._assist = False
+        self.longitudinal._still_time = 0.0
+        self._last_target = target
+        self._dbg["safety"] = target
+        throttle, brake = self._control(v, target, now, dt)
+        gear = GearMode.REVERSE if self.reverse else GearMode.DRIVE
+        if self.phase == "park":
+            gear = GearMode.PARKING
+            throttle, brake = 0.0, 1.0
+        self.longitudinal.last_throttle = throttle
+        self.longitudinal.last_brake = brake
+        cmd = VehicleControl(
+            gear=gear, throttle=throttle, brake=brake, steering=self.last_angle
+        )
+        if self.cfg.LOG_INTERVAL > 0:
+            self._log(msg, path, s, d, v, target, self.phase == "park", cmd)
+        return cmd
 
 
 # ================= 第 24 题  斜坡泊车  [s24_slope_parking.py] =================
@@ -5516,62 +9948,1309 @@ class Scene24(SceneBase):
     NUMBER = 24
     TITLE = "斜坡泊车"
     KIND = SceneKind.PARK
+    LOG_ALL = True
     SETTINGS = {
-        "PARK_SPEED": 2.0,
-        "PARK_SLOPE_REVERSE_SPEED": 0.35,
-        "PARK_PARALLEL_MIN_RADIUS": 4.95,
+        "PARK_SPEED": 2.15,
+        "PARK_REVERSE_SPEED": 0.54,
+        "PARK_PARALLEL_MIN_RADIUS": 4.55,
     }
 
-    def _plan_parking(self, msg, goal_point):
-        self._park_reverse_speed = self.cfg.PARK_SLOPE_REVERSE_SPEED
-        self._park_path = self._parallel_path(
-            msg, goal_point, max_dist=45.0, clearance=-0.5, target_bias=0.0
+    def step(self, msg):
+        vehicle = field(msg, "main_vehicle", "data_main_vehicle")
+        gear = field(vehicle, "gear")
+        self.actual_gear = getattr(gear, "value", gear)
+        return super().step(msg)
+
+    def _lane_debug(self, x, y):
+        return (
+            super()._lane_debug(x, y)
+            + f" 实际挡位={self.actual_gear} 倒车起步等待={self.launch_age:.2f}s 坡起补偿={self.retry:.4f}"
         )
+
+    def _plan_parking(self, msg, goal):
+        # 车位中心为原点，u 沿道路，n 指向车位。左右车位使用同一套几何。
+        self._park_target = goal
+        self.heading = ego_yaw(msg)
+        self.u = (math.cos(self.heading), math.sin(self.heading))
+        x, y = self._prev_position
+        dx, dy = goal[0] - x, goal[1] - y
+        self.side = 1 if self.u[0] * dy - self.u[1] * dx > 0 else -1
+        self.n = (-self.side * self.u[1], self.side * self.u[0])
+        self.depth = dx * self.n[0] + dy * self.n[1]
+        self.depth = max(0.2, self.depth)
+        self.offset = 1.44
+        self.gain = 4.0
+        self.end_x = -0.81
+        self.start = self.end_x + math.sqrt(
+            max(1.0, 4 * self.cfg.PARK_PARALLEL_MIN_RADIUS * self.depth - self.depth**2)
+        )
+        self._park_reverse_start = self._world(self.start, -self.depth)
+        self._park_final_yaw = self.heading
+        self._park_path = Path([(x, y), self._park_reverse_start])
+        self.phase = "approach"
+        self.stop_window = None
+        self.hold_pressure = 0.061
+        self.loaded = False
+        self.traction = 0.0
+        self.had_motion = False
+        self.last_x = None
+        self.peak_x = None
+        self.climb = self.hill_hold = False
+        self.loss_time = self.stopped_time = 0.0
+        self.retry = 0.0
+        self.coast_time = 0.0
+        self.high_resistance = False
+        self.grade_brake = 0.0
+        self.downhill = False
+        self.since = None
+        self.sample = None
+        self.weak = False
+        self.probe = 0.0
+        self.weak_time = 0.0
+        self.last_angle = 0.0
+        self.rolling = 0.0
+        self.launch_age = 0.0
+        self.creep_time = 0.0
+        self.slow_drive = False
+        self.takeup = 0.0
+        self.soft_pull = False
+        self.peak_pull = 0.0
+        self.stop_anchor = None
+
+    def _world(self, x, y):
+        return tuple(
+            self._park_target[i] + x * self.u[i] + y * self.n[i] for i in (0, 1)
+        )
+
+    def _local(self):
+        dx, dy = (self._prev_position[i] - self._park_target[i] for i in (0, 1))
+        return dx * self.u[0] + dy * self.u[1], dx * self.n[0] + dy * self.n[1]
+
+    def _reverse_angle(self, x, y, phi):
+        # 根据位移和航向增量估计定位点到后轴的距离及实际转弯半径。
+        if self.sample is None:
+            self.sample = (x, y, phi)
+        px, py, pa = self.sample
+        da = phi - pa
+        if abs(da) > 0.075:
+            mid = (phi + pa) / 2
+            along = -(x - px) * math.cos(mid) + (y - py) * math.sin(mid)
+            lateral = (x - px) * math.sin(mid) + (y - py) * math.cos(mid)
+            if 0.12 < along < 0.85 and da > 0 and abs(self.last_angle) > 0.42:
+                offset = clamp(-lateral / (2 * math.sin(da / 2)), 0.0, 1.8)
+                self.offset += 0.75 * (offset - self.offset)
+                gain = clamp(abs(self.last_angle) * along / da, 3.2, 4.65)
+                self.gain += 0.4 * (gain - self.gain)
+            self.sample = (x, y, phi)
+        # 后轴沿两段反向圆弧退入平行车位，末段沿车位轴线延伸。
+        co, si = math.cos(phi), math.sin(phi)
+        rx, ry = x + self.offset * (1 - co), y + self.offset * si
+        tx = rx - 1.12
+        ty = self._curve(tx)
+        ax, ay = tx - rx, ty - ry
+        k = 2 * (co * ay + si * ax) / max(0.45, ax * ax + ay * ay)
+        return clamp(-self.side * self.gain * k, -1, 1)
+
+    def _curve(self, x):
+        span = max(0.1, self.switch_x - self.end_x)
+        r = (span**2 + self.depth**2) / (4 * self.depth)
+        z = clamp(x - self.end_x, 0, span)
+        rise = r - math.sqrt(max(0, r * r - min(z, span - z) ** 2))
+        return -rise if z < span / 2 else rise - self.depth
+
+    def _settled(self, now, v, duration):
+        # 制动期间按阶段独立计时。允许微小车速波动，同时检查实际位移和换挡瞬时速度。
+        if self.stop_window is None or self.stop_window[0] != self.phase:
+            self.stop_window = (self.phase, now, self._prev_position)
+            self.hold_pressure = 0.061
+        _, start, point = self.stop_window
+        drift = math.dist(point, self._prev_position)
+        if v >= 0.05 or drift > 0.011:
+            if self.loaded and drift > 0.011 and now - start >= 0.18 and v < 0.09:
+                self.hold_pressure = min(0.085, self.hold_pressure + 0.006)
+            self.stop_window = (self.phase, now, self._prev_position)
+            return False
+        return (
+            now - start >= duration and v < 0.012 and self.longitudinal.last_brake > 0
+        )
+
+    def _control(self, v, target, now, dt):
+        c = self.longitudinal
+        elapsed = now - c._last_time if c._last_time is not None else 0
+        raw = (v - c._last_speed) / elapsed if elapsed > 0 else None
+        c.sample_accel = raw
+        c.sample_dt = elapsed if elapsed > 0 else None
+        c._last_speed, c._last_time = v, now
+        c.max_abs_accel = max(c.max_abs_accel, abs(raw or 0))
+        a = clamp(raw or 0, -12, 12)
+        c.filtered_accel += (1 - math.exp(-dt / 0.14)) * (a - c.filtered_accel)
+        af = c.filtered_accel
+        c._pedal_model = "park_v45"
+        c.drive_mode = "park_v45_" + self.phase
+        if self._urgent:
+            return 0.0, 1.0
+        if (
+            self.reverse
+            and self.phase in ("shift", "reverse")
+            and self.actual_gear not in (None, GearMode.REVERSE.value)
+        ):
+            c.drive_mode = "park_v45_confirm_reverse"
+            return 0.0, 0.12 if v < 0.03 else 0.035
+        if self.phase == "settle_center" and self.loaded and self.downhill:
+            # 锁定停车意图，停车前不松刹、不再补油。接近静止才提高保持压力。
+            if v < 0.065 or self.stop_anchor is not None:
+                if self.stop_anchor is None:
+                    self.stop_anchor = self._prev_position
+                drift = math.dist(self._prev_position, self.stop_anchor)
+                return 0.0, max(
+                    c.last_brake,
+                    0.061,
+                    min(0.13, 0.061 + max(0.0, drift - 0.006) * 2.5),
+                )
+            return 0.0, 0.046 if v < 0.17 else 0.042
+        if target <= 0:
+            if (
+                self.loaded
+                and self.phase
+                in ("settle", "shift", "finish", "center", "settle_center")
+                and v < 0.17
+            ):
+                return 0.0, self.hold_pressure
+            if v < 0.055:
+                return 0.0, 0.046
+            return 0.0, min(0.18 if self.weak else 0.042, 0.034 + 0.055 * v)
+        if self.loaded and self.phase == "center" and self.downhill:
+            # 前进挡回正时车速反馈没有方向，用纵向位移判断后滑。
+            x = self._local()[0]
+            dx = x - self.center_x
+            self.center_x = x
+            if abs(dx) > 0.0002:
+                self.rolling_back = dx < 0
+            elif v < 0.015:
+                self.rolling_back = False
+            signed = -v if self.rolling_back else v
+            c.drive_mode = "park_v45_align"
+            # 起步先探测动力响应。换挡后的传动延迟期间禁止积分堆积。
+            self.align_age += dt
+            age = self.align_age
+            weak_pull = (
+                age > 0.28
+                and -0.82 < (signed - self.prev_signed) / max(dt, 0.01) < 0.42
+                and signed < -0.12
+            )
+            if (
+                (weak_pull and signed < -0.45)
+                or signed < -0.86
+                or (age > 0.67 and not self.quick_time and signed < -0.36)
+                or (
+                    self.align_retry
+                    and (
+                        signed < -0.41
+                        or (self.align_origin - x > 0.105 and signed < -0.14)
+                    )
+                )
+            ):
+                self.align_hold = True
+            if self.align_hold:
+                c.drive_mode = "park_v45_align_hold"
+                if v > 0.06:
+                    return 0.0, 0.060
+                self.align_hold = False
+                self.align_origin = x
+                self.align_age = 0.0
+                self.align_started = False
+                self.align_acc = self.prev_signed = self.quick_time = 0.0
+                self.align_retry = min(0.0108, self.align_retry + 0.010)
+                return 0.0, 0.061
+            # 通过连续位移估计有符号加速度，过零时避免把后滑当成前进。
+            slope = clamp((signed - self.prev_signed) / max(dt, 0.01), -6.0, 6.0)
+            self.prev_signed = signed
+            self.align_acc += (1 - math.exp(-dt / 0.12)) * (slope - self.align_acc)
+            if signed > 0.025 and x > self.align_origin + 0.002:
+                self.align_started = True
+                self.align_origin = max(self.align_origin, x)
+            if (
+                0.16 < age < 0.81
+                and slope > 0.85
+                and not self.align_retry
+                and c.last_throttle < 0.011
+            ):
+                self.quick_time += dt
+            # 后滑减缓不等于已经向前。小油门迟迟未能克服坡阻时平滑增加牵引。
+            if age > 0.18:
+                self.peak_pull = max(self.peak_pull, slope)
+            if (
+                self.quick_time >= 0.057
+                and age > 0.47
+                and signed < -0.035
+                and slope < 0.25
+                and self.peak_pull < 2.5
+            ):
+                self.soft_pull = True
+            if self.soft_pull and self.align_retry < 0.0105:
+                c.drive_mode = "park_v45_align_grade"
+                ahead = signed + 0.17 * self.align_acc
+                req = clamp(0.0102 + 0.0045 * (target - ahead), 0.004, 0.0122)
+                return min(
+                    self.cfg.MAX_THROTTLE,
+                    clamp(
+                        req, c.last_throttle - 0.014 * dt, c.last_throttle + 0.020 * dt
+                    ),
+                ), 0.0
+            if self.quick_time >= 0.057:
+                c.drive_mode = "park_v45_align_fine"
+                ahead = signed + 0.22 * self.align_acc
+                self.balance = clamp(
+                    self.balance + dt * 0.0018 * (target - ahead), 0.0028, 0.006
+                )
+                req = clamp(self.balance + 0.004 * (target - ahead), 0.001, 0.0068)
+                return min(
+                    self.cfg.MAX_THROTTLE,
+                    clamp(
+                        req, c.last_throttle - 0.055 * dt, c.last_throttle + 0.025 * dt
+                    ),
+                ), 0.0
+            if not self.align_started and age < (
+                0.70 if not self.align_retry else 0.37
+            ):
+                return min(
+                    0.0082 + self.align_retry,
+                    (0.105 + 8 * self.align_retry) * age,
+                    self.cfg.MAX_THROTTLE,
+                ), 0.0
+            # 根据速度误差和加速度反馈缓调油门。达到目标车速后保留抵坡动力。
+            pred = signed + 0.13 * self.align_acc
+            want = clamp(2.5 * (target - pred), -1.05, 0.85)
+            rate = clamp(0.009 * (want - self.align_acc), -0.025, 0.023)
+            pedal = c.last_throttle + dt * rate
+            if signed < -0.1 and self.align_acc < 0.05:
+                pedal = max(pedal, c.last_throttle + dt * 0.038)
+            if signed > 0 and (slope > 2.8 or self.align_acc > 1.7):
+                pedal = min(pedal, c.last_throttle * 0.87)
+            if signed > target + 0.22:
+                pedal = min(pedal, 0.002)
+            return clamp(pedal, 0.0, min(0.019, self.cfg.MAX_THROTTLE)), 0.0
+        if self.uphill_clear:
+            # 车速是绝对值。用沿道路方向的位移判断是否向后滑动。
+            x = self._local()[0]
+            if self.peak_x is None:
+                self.peak_x = x
+            self.peak_x = max(x, self.peak_x)
+            dx = 0.0 if self.last_x is None else x - self.last_x
+            self.last_x = x
+            # 重启时给传动系统留出响应时间。已经重新向前移动时不再保持后溜制动。
+            if dx > 0.001 and v > 0.04:
+                self.hill_hold = False
+                self.peak_x = x
+                self.stopped_time = 0.0
+            if dx < 0 and (
+                (self.retry == 0 and self.peak_x - x > 0.002 and v > 0.035)
+                or (self.peak_x - x > 0.015 and (v > 0.15 or self.peak_x - x > 0.060))
+            ):
+                self.hill_hold = self.climb = True
+            if self.hill_hold:
+                c.drive_mode = "park_v45_rollback"
+                self.stopped_time = self.stopped_time + dt if v < 0.035 else 0.0
+                if self.stopped_time < 0.16:
+                    return 0.0, 0.046
+                self.peak_x = x
+                self.hill_hold = False
+                self.stopped_time = 0.0
+                self.retry = min(0.012, self.retry + 0.001)
+            if v > 0.45:
+                self.had_motion = True
+            if v < target - 0.25 and (af < -0.38 or v < 0.25) and self.had_motion:
+                self.loss_time += dt
+            else:
+                self.loss_time = max(0.0, self.loss_time - dt)
+            if self.loss_time > 0.12 or (v > 1.25 and v < target - 0.35 and af < -0.4):
+                self.climb = True
+            if self.loaded and self.remaining < 3.8 and not self.hill_hold and v > 0.3:
+                c.drive_mode = "park_v45_entry"
+                pred = v + 0.18 * max(a, af, 0)
+                if a > 3.3 or af > 2.2 or pred > target + 0.65:
+                    return 0.0, 0.0
+                desired = clamp((target - v) * 1.3 - 0.28, -1.35, 0.6)
+                pedal = c.last_throttle + dt * clamp(
+                    0.006 * (desired - max(af, 0.65 * a)), -0.015, 0.008
+                )
+                if pred < target + 0.28 and a < 1.9 and self.remaining > 0.52:
+                    pedal = max(
+                        pedal, min(0.78 * self.traction, c.last_throttle + 0.009 * dt)
+                    )
+                return clamp(pedal, 0.0, min(0.019, self.cfg.MAX_THROTTLE)), 0.0
+            if self.climb and v < target:
+                c.drive_mode = "park_v45_climb"
+                c._assist = True
+                # 短时加速度波动用渐进收油消化。动力突然增大时保留快速卸载。
+                if self.retry == 0 and v < 0.6 and af < -1.5:
+                    return min(c.last_throttle, 0.004), 0.0
+                high = max(a, af)
+                if high > 3.65 or af > 2.4:
+                    return 0.0002, 0.0
+                if high > 2.45 or af > 1.8:
+                    return c.last_throttle * 0.77, 0.0
+                pred = v + 0.21 * max(0.0, high)
+                want = clamp(1.2 * (target - pred), -0.75, 0.78)
+                rate = clamp(0.007 * (want - max(af, 0.7 * a)), -0.013, 0.009)
+                if high > 1.55:
+                    rate = min(rate, -0.008)
+                pedal = c.last_throttle + rate * dt
+                # 上次起步动力不足时提高下一次的起步基准，只有实际前进后才消退。
+                if v < 0.28 and self.retry > 0:
+                    # 后溜时绝对车速上升不代表向前加速。避免瞬间跳到上一次峰值。
+                    base = 0.004 + self.retry
+                    if dx <= 0.0:
+                        pedal = max(pedal, c.last_throttle + 0.004 * dt)
+                    floor = min(base, c.last_throttle + min(dt * 0.10, 0.004))
+                    ceiling = max(base + 0.001, c.last_throttle + dt * 0.002)
+                    pedal = clamp(pedal, floor, ceiling)
+                if v > 0.45 and self.peak_x - x < 0.004:
+                    self.retry = max(0.0, self.retry - 0.003 * dt)
+                return clamp(pedal, 0.0, min(self.cfg.MAX_THROTTLE, 0.019)), 0.0
+            if v >= target:
+                self.climb = False
+                self.retry = 0.0
+        if self.phase == "reverse":
+            # 松刹后短暂观察坡道自滑，确认无需动力时只用制动调速。
+            self.coast_time += dt
+            if (
+                self.coast_time <= 0.42
+                and v > 0.035
+                and a > 0.10
+                and c.last_throttle == 0
+            ):
+                self.downhill = True
+            if self.coast_time < 0.38 and v < 0.25:
+                return 0.0, 0.0
+            if self.downhill:
+                c.drive_mode = "park_v45_descent"
+                error = v - target
+                self.grade_brake = clamp(
+                    self.grade_brake + dt * 0.042 * error, 0.0, 0.041
+                )
+                brake = clamp(self.grade_brake + 0.067 * error + 0.009 * af, 0.0, 0.052)
+                if v < 0.03 and self.coast_time > 1.1:
+                    self.downhill = False
+                return 0.0, brake
+        # 低响应模型需先用微小油门增量验证，静止时不持续加大油门。
+        if (
+            not self.weak
+            and not self.reverse
+            and v < 0.16
+            and target > 1
+            and now - self.begin < 1.15
+        ):
+            if self.probe > 0:
+                self.probe += dt
+                if self.probe < 0.38 and a < 0.23:
+                    return 0.00455, 0.0
+                self.weak = 0.016 < a - self.probe_a < 0.075 and 0.07 < a < 0.19
+                self.probe = 0
+            elif 0.05 < a < 0.13 and 0.0035 <= c.last_throttle <= 0.0037:
+                self.weak_time += dt
+                if self.weak_time > 0.16:
+                    self.probe = dt
+                    self.probe_a = a
+                    return 0.00455, 0.0
+            else:
+                self.weak_time = 0.0
+        err = target - v
+        if self.weak:
+            if err < -0.035:
+                return 0.0, min(0.18, -err * 0.42)
+            power = (0.13 + 0.22 * v + clamp(2 * err, -0.8, 1.22)) / (
+                18 + 42 * math.exp(-v / 1.6)
+            )
+            return clamp(power, 0.0, c.last_throttle + 0.085 * dt), 0.0
+        if err < -0.045:
+            return 0.0, 0.0 if min(a, af) < -1.55 else min(
+                0.038, c.last_brake + 0.1 * dt, -err * 0.072
+            )
+        if a > 2.2 or af > 1.6:
+            return (0.0002 if err > 0.15 else 0.0), 0.0
+        if self.slow_drive:
+            # 持续蠕行时用速度闭环保持牵引，提前按加速度反馈收油。
+            c.drive_mode = "park_v45_creep"
+            c._assist = True
+            c._still_time = self.launch_age
+            pred = v + 0.22 * max(af, a * 0.6, 0)
+            want = clamp(1.6 * (target - pred), -0.5, 0.48)
+            rate = clamp(0.015 * (want - af), -0.025, 0.0025)
+            pedal = clamp(
+                c.last_throttle + rate * dt, 0, min(0.012, self.cfg.MAX_THROTTLE)
+            )
+            if a > 1.2 or af > 0.9 or pred > target + 0.04:
+                pedal = min(pedal, 0.0036)
+            return pedal, 0.0
+        if self.phase == "reverse" and self.launch_age > 0 and v < 0.10:
+            # 保留低油门接合时间。静止确认后缓慢试探，检测到动力响应马上收油。
+            c._still_time = self.launch_age
+            c._assist = self.launch_age > 3.6
+            c.drive_mode = "park_v45_assist" if c._assist else "park_v45_reverse"
+            level = min(0.004, 0.0036 + max(0, self.launch_age - 1.1) * 0.00045)
+            if c._assist:
+                level = min(0.012, 0.004 + (self.launch_age - 3.6) * 0.0011)
+            self.takeup = max(self.takeup, level - 0.004)
+            if level > 0.0044:
+                level = max(0.0036, level * (1 - 2 * (v + 0.14 * max(0, a))))
+            elif v > 0.025 or a > 0.65 or af > 0.45:
+                level = min(level, max(0.0036, c.last_throttle - dt * 0.005))
+            return min(self.cfg.MAX_THROTTLE, level), 0.0
+        if v < 0.1 and target > 0.16:
+            self.rolling += dt
+            return min(0.004, 0.0036 + max(0, self.rolling - 1.1) * 0.00045), 0.0
+        self.rolling = 0.0
+        # 牵引力出现后平滑退出补偿，防止再次掉回静摩擦区。
+        extra = self.takeup * clamp(1 - v / 0.50, 0, 1) if self.reverse else 0.0
+        if self.reverse and a > 1.35:
+            extra = 0.0
+        pred = v + 0.20 * max(0, af, a * 0.7)
+        if pred > target + 0.035:
+            return (0.0002 if err > 0.15 else 0.0), 0.0
+        want = clamp(1.5 * (target - pred), -0.5, 0.85)
+        rate = clamp(0.009 * (want - af), -0.023, 0.005)
+        pedal = clamp(
+            c.last_throttle + dt * rate,
+            0.0,
+            min(0.009, 0.00395 + extra + 0.00165 * v * v),
+        )
+        return max(0.0002 if err > 0.15 else 0.0, pedal), 0.0
+
+    def _step_valid(self, msg):
+        self._refresh_scene(msg)
+        self._urgent = False
+        self._prev_position = (float(msg.pose_gnss.pos_x), float(msg.pose_gnss.pos_y))
+        now = float(msg.scene_status.used_time)
+        dt = min(0.10, self._frame_dt)
+        v = msg.main_vehicle.speed
+        if self.static.vla_extension is not None:
+            return self._brake()
         if self._park_path is None:
-            self._park_path = self._slope_park_path(msg, goal_point)
+            _, goal = self._goal(msg)
+            if not goal:
+                return self._brake()
+            self._plan_parking(msg, goal)
+            self.begin = now
+        x, y = self._local()
+        phi = -self.side * wrap_angle(ego_yaw(msg) - self.heading)
+        self._goal_dist = math.hypot(x, y)
+        self._path_source = "parking"
+        margin = self.start - x if not self.reverse else x - self.end_x
+        limit = self.cfg.PARK_REVERSE_SPEED if self.reverse else self.cfg.PARK_SPEED
+        # 直道留出爬坡速度，接近车位时仍受实时停车距离、让行和障碍物限制。
+        if self.phase == "approach" and not self.weak:
+            limit = min(3.25, 2.15 + max(0.0, margin - 5.0) * 0.22)
+        if self.reverse and self.high_resistance and not self.downhill:
+            limit = 0.95
+        target = min(
+            limit, stopping_speed(margin, 0.73, 0.44), max(0.19, 1.05 * margin)
+        )
+        angle = 0.0
+        # 坡上接近车位仍需抵消重力。记录大负载下维持前进的油门，
+        # 在最后几米按剩余距离调速，不能仅因目标速度降低就撤掉牵引。
+        if (
+            self.phase == "approach"
+            and margin < 6
+            and self.climb
+            and v > 0.8
+            and self.longitudinal.last_throttle > 0.011
+        ):
+            self.loaded = True
+            self.traction = max(
+                self.traction, min(0.016, self.longitudinal.last_throttle)
+            )
+        self.remaining = margin
+        if self.loaded and self.phase == "approach":
+            target = min(
+                limit, max(0.35, math.sqrt(max(0, 2 * 1.35 * (margin - 0.14))))
+            )
+        capture = 0.09
+        if self.loaded:
+            capture = clamp(0.16 + 0.10 * v + v * v / 5.5, 0.16, 0.92)
+            if v < 0.16 and margin <= 0.49:
+                capture = 0.49
+        if self.phase == "approach" and margin <= capture:
+            self.phase = "settle"
+        if self.phase == "settle":
+            target = 0.0
+            if self._settled(now, v, 0.38):
+                self.reverse = True
+                self.switch_x = x
+                self.depth = -y
+                self.phase = "shift"
+                self.since = now
+                self.rolling = 0.0
+                self.depth = max(0.2, self.depth)
+                pts = []
+                for i in range(41):
+                    along = x + (self.end_x - x) * i / 40
+                    pts.append(self._world(along, self._curve(along)))
+                self._park_path = Path(pts)
+        if self.reverse:
+            angle = self._reverse_angle(x, y, phi)
+            if self.phase == "shift":
+                target = 0.0
+                if self.loaded and self.actual_gear not in (
+                    None,
+                    GearMode.REVERSE.value,
+                ):
+                    self.since = now
+                elif now - self.since >= 0.32:
+                    self.phase = "reverse"
+            elif self.phase == "reverse" and margin <= 0.095:
+                self.phase = "finish"
+                self.since = now
+            if self.phase == "finish":
+                target = 0.0
+                if (
+                    self._settled(now, v, 0.35)
+                    and abs(y) < 0.35
+                    and abs(x) < 1.1
+                    and abs(phi) < math.radians(7)
+                ):
+                    self.reverse = False
+                    self.phase = "center"
+                    self.center_x = self.align_origin = x
+                    self.align_retry = 0.0
+                    self.align_age = self.align_acc = self.prev_signed = (
+                        self.quick_time
+                    ) = 0.0
+                    self.balance = 0.004
+                    self.align_started = False
+                    self.align_hold = self.rolling_back = False
+                    self.since = now
+                    self.rolling = 0.0
+                    self._park_path = Path([self._prev_position, self._park_target])
+        elif self.phase == "approach":
+            angle = self.side * clamp(
+                0.36 * (y + self.depth) - 1.8 * phi, -0.065, 0.065
+            )
+        # 留出车头转入空间，倒车停稳后挂前进挡，低速回到车位中心。
+        if self.phase == "center":
+            angle = clamp(-self.side * 6.5 * phi, -0.45, 0.45)
+            target = 0.0
+            if self.actual_gear not in (None, GearMode.DRIVE.value):
+                self.since = now
+            elif now - self.since >= (0.18 if self.loaded and self.downhill else 0.35):
+                target = min(0.45, max(0.16, -x * 0.95))
+                if self.loaded and self.downhill:
+                    target = min(0.48, max(0.18, -x * 1.45))
+                    angle = clamp(-self.side * (7.5 * phi - 2.5 * y), -0.86, 0.86)
+                stop_at = 0.11
+                if self.loaded and self.downhill:
+                    stop_at = clamp(0.115 * v + v * v / 5.8, 0.025, 0.13)
+                    # 进入中心区域且即将停车时立即锁住，防止等到后滑才重启。
+                    if v > 0.75 and not self.rolling_back:
+                        stop_at = min(0.32, 0.115 * v + v * v / 5.8)
+                    if (
+                        abs(y) < 0.18
+                        and abs(phi) < math.radians(5)
+                        and (
+                            v < 0.14
+                            or self.rolling_back
+                            or (v < 0.32 and self.align_acc < -0.7)
+                        )
+                    ):
+                        stop_at = max(stop_at, 0.145)
+                if x >= -stop_at:
+                    self.phase = "settle_center"
+                    self.since = now
+        if self.phase == "settle_center":
+            target = angle = 0.0
+            if (
+                self._settled(now, v, 0.35)
+                and abs(x) < 0.35
+                and abs(y) < 0.35
+                and abs(phi) < math.radians(7)
+            ):
+                self.phase = "park"
+                self.hold_start = now
+        if self.phase == "park":
+            target = angle = 0.0
+            if v > 0.055:
+                self.hold_start = None
+            elif self.hold_start is None:
+                self.hold_start = now
+
+        path = self._park_path
+        s, d, _ = path.project(*self._prev_position)
+        self._dbg = {"goal": target}
+        target, wait = self._conflict_constraint(msg, path, s, v, target)
+        self._dbg["yield"] = target
+        target, _ = self._guard(msg, v, target, not self.reverse)
+        if self._urgent:
+            target = 0.0
+        self.uphill_clear = (
+            self.phase == "approach"
+            and not self.weak
+            and not wait
+            and not self._urgent
+            and self.actual_gear in (None, GearMode.DRIVE.value)
+            and target >= (0.34 if self.loaded else 1.45)
+            and target >= self._dbg["goal"] - 1e-6
+        )
+        if not self.uphill_clear:
+            self.last_x = self.peak_x = None
+            self.climb = self.hill_hold = False
+            self.loss_time = self.stopped_time = self.retry = 0.0
+        # 判断真正的停滞，不能因等待避障、换挡或短暂的车速噪声累计补油。
+        ready = (
+            self.phase == "reverse"
+            and not self._urgent
+            and not wait
+            and self.actual_gear in (None, GearMode.REVERSE.value)
+            and target >= 0.16
+            and target >= self._dbg["goal"] - 1e-6
+            and (msg.main_vehicle.brake or 0) < 0.005
+        )
+        if not ready:
+            self.launch_age = self.creep_time = self.takeup = 0.0
+            self.slow_drive = False
+        elif v >= 0.10:
+            self.launch_age = self.creep_time = 0.0
+            if v >= 0.5:
+                self.takeup = 0.0
+        else:
+            # 挪动几厘米仍可能是低速蠕行，不能据此撤销起步补偿。
+            self.launch_age += dt
+            if self.launch_age > 3.6 and not self.downhill:
+                self.high_resistance = True
+            if self.launch_age > 4.5 and v >= 0.012:
+                self.creep_time += dt
+            else:
+                self.creep_time = max(0.0, self.creep_time - dt)
+            if self.creep_time >= 0.35:
+                self.slow_drive = True
+            if self.launch_age > 2.5 and not self.slow_drive and v < 0.025:
+                angle *= 1 - 0.75 * clamp((self.launch_age - 2.5) / 0.7, 0, 1)
+        self.last_angle = clamp(
+            angle, self.last_angle - 3.2 * dt, self.last_angle + 3.2 * dt
+        )
+        self.longitudinal._assist = False
+        self.longitudinal._still_time = 0.0
+        self._last_target = target
+        self._dbg["safety"] = target
+        throttle, brake = self._control(v, target, now, dt)
+        gear = GearMode.REVERSE if self.reverse else GearMode.DRIVE
+        if self.phase == "park":
+            gear = GearMode.PARKING
+            throttle, brake = 0.0, 1.0
+        self.longitudinal.last_throttle = throttle
+        self.longitudinal.last_brake = brake
+        cmd = VehicleControl(
+            gear=gear, throttle=throttle, brake=brake, steering=self.last_angle
+        )
+        if self.cfg.LOG_INTERVAL > 0:
+            self._log(msg, path, s, d, v, target, self.phase == "park", cmd)
+        return cmd
 
 
 # ================= 第 25 题  绿灯禁行  [s25_blocked_green.py] =================
+class BlockedGreenPedals(BaseLongitudinal):
+    def _reset_straight(self):
+        self._pedal_model = "exit_v46"
+        self._still_time = 0.0
+        self._assist = False
+        self._launch = True
+        self._launch_level = self.cfg.LAUNCH_PEDAL
+        self._rolling_time = 0.0
+        self.settle = 0.0
+        self.weak_time = 0.0
+        self.probe_time = 0.0
+        self.probe_start = None
+        self.low_gain = False
+        self.slow_roll = 0.0
+
+    def _start(self, v, high, dt):
+        # 静止时缓慢试探，车身微动后继续维持牵引，避免只走几厘米又停。
+        self._still_time += dt
+        self._assist = self._still_time > 0.55
+        self.drive_mode = "exit_v46_assist" if self._assist else "exit_v46_launch"
+        if high > 2.45 or self.filtered_accel > 1.90:
+            self._launch_level = min(self._launch_level, 0.0023)
+            self.drive_mode = "exit_v46_ease"
+            return min(self.cfg.MAX_THROTTLE, 0.00045), 0.0
+        if high > 1.35:
+            self._launch_level = min(self._launch_level, 0.0026)
+        elif self._assist:
+            change = clamp(
+                0.0019 * (0.83 - max(self.filtered_accel, 0.65 * high)), -0.004, 0.00062
+            )
+            # 长延迟下不能在动力尚未接合时持续累加。确认微动后再平缓补偿。
+            ceiling = 0.00405
+            if v > 0.045 or self._still_time > 3.35:
+                ceiling = 0.0052
+                if v < 0.3 and high < 0.4:
+                    change = max(change, 0.00092)
+            self._launch_level = clamp(
+                self._launch_level + dt * change,
+                0.0021,
+                max(ceiling, self._launch_level),
+            )
+        u = self._launch_level
+        if self._last_speed is not None:
+            u = min(u, self.last_throttle + 0.0045 * dt)
+        return min(self.cfg.MAX_THROTTLE, u), 0.0
+
+    def _straight_command(self, v, target, dt):
+        a, af = self._accel, self.filtered_accel
+        high = max(a, af)
+        # 小步提高油门后再次验证响应。动力未接合、车速不变时不切换。
+        if self._launch and self.clear and v < 0.16 and self._still_time < 1.1:
+            if self.probe_start is None:
+                if 0.05 < a < 0.13 and 0.0035 <= self.last_throttle <= 0.0037:
+                    self.weak_time += dt
+                else:
+                    self.weak_time = 0.0
+                if self.weak_time >= 0.17 and v > 0.01:
+                    self.probe_start = a
+            if self.probe_start is not None and 0.035 < a < 0.22:
+                self.probe_time += dt
+                if self.probe_time < 0.37:
+                    self.drive_mode = "exit_v46_probe"
+                    return min(0.00455, self.cfg.MAX_THROTTLE), 0.0
+                self.low_gain = 0.016 < a - self.probe_start < 0.075
+        if high > 1.5:
+            self.low_gain = False
+            self.probe_start = None
+        clear = (
+            self.clear and target >= 1.5 and self.last_brake <= 0 and v < target - 0.35
+        )
+        if not clear or v >= 1.70:
+            self._launch = False
+        elif self._launch:
+            self._rolling_time = self._rolling_time + dt if v >= 1.15 else 0.0
+            if self._rolling_time >= 0.32:
+                self._launch = False
+        elif v < 0.28:
+            self._launch = True
+            self._rolling_time = 0.0
+            self._launch_level = self.cfg.LAUNCH_PEDAL
+        # 仅在直道且前方可通行时补偿持续低速。等到车轮已滚动，避免动力接合延迟造成冲击。
+        if (
+            clear
+            and not self.bending
+            and 0.12 <= v < target - 0.55
+            and af < 1.15
+            and high < 2.1
+        ):
+            self.slow_roll += dt
+        else:
+            self.slow_roll = 0.0
+        if self.slow_roll >= 0.18:
+            self.drive_mode = "exit_v46_pull"
+            ceiling = min(0.012, 0.00395 + 0.00165 * v * v)
+            rate = clamp(0.010 * (1.20 - af) - 0.004 * max(0, a - af), -0.012, 0.006)
+            return clamp(
+                self.last_throttle + dt * rate, 0, min(ceiling, self.cfg.MAX_THROTTLE)
+            ), 0.0
+        if self._launch:
+            return self._start(v, high, dt)
+        self._still_time = 0.0
+        self._assist = False
+        if high > 2.55 or af > 2.15:
+            self.drive_mode = "exit_v46_ease"
+            return 0.0, 0.0
+
+        prediction = v + 0.24 * max(0.0, high)
+        want = clamp(1.25 * (target - prediction - 0.08), -0.85, 0.82)
+        if v > target + 0.13 or (self.last_brake > 0 and v > target + 0.03):
+            self.drive_mode = "exit_v46_trim"
+            b = clamp(
+                (v - target - 0.08) * 0.028,
+                0.0,
+                min(0.032, self.last_brake + 0.065 * dt),
+            )
+            if min(a, af) < -1.65:
+                b = 0.0
+            return 0.0, min(self.cfg.MAX_BRAKE, b)
+        if self.last_brake > 0:
+            return 0.0, 0.0
+        self.drive_mode = "exit_v46_bend" if self.bending else "exit_v46_drive"
+        if high > 1.4 or (a > 0.8 and a - af > 0.42):
+            self.settle = 0.15
+        self.settle = max(0.0, self.settle - dt)
+        blend = clamp((v - 1.1) / 1.8, 0.0, 1.0)
+        rate = clamp(
+            (0.005 + 0.009 * blend) * (want - max(af, 0.7 * a)),
+            -0.016 - 0.018 * blend,
+            0.0018 + 0.004 * blend,
+        )
+        limit = 0.00385 + 0.00735 * blend
+        u = clamp(self.last_throttle + rate * dt, 0.0, limit)
+        if self.settle > 0:
+            u = min(u, 0.0013)
+        if prediction > target + 0.05:
+            u = 0.0
+        return min(self.cfg.MAX_THROTTLE, u), 0.0
+
+
 class Scene25(SceneBase):
     NUMBER = 25
     TITLE = "绿灯禁行"
     KIND = SceneKind.INTERSECTION
-    SETTINGS = {
+    SETTINGS: ClassVar[dict] = {
         "INTERSECTION_SPEED": 6.5,
-        "DOWNSTREAM_BLOCK_DIST": 20.0,
-        "GREEN_BLOCK_CREEP_SPEED": 4.0,
+        "DOWNSTREAM_BLOCK_DIST": 48.0,
+        "GREEN_BLOCK_CREEP_SPEED": 3.9,
         "STOP_LINE_MARGIN": 1.5,
+        "SIGNAL_LATERAL": 13.0,
+        "STRAIGHT_SPEED": 3.9,
+        "LAUNCH_PEDAL": 0.0036,
+        "LATERAL_ACCEL": 1.35,
+        "STEERING_RATE": 0.086,
+        "LOOKAHEAD_MIN": 1.7,
+        "LOOKAHEAD_GAIN": 0.40,
     }
-    CHECK_EXIT = True
     CROSSING = True
+    CHECK_EXIT = True
+    SIGNAL_DIRECTION = STRAIGHT
+    PEDALS = BlockedGreenPedals
+    LOG_ALL = True
+
+    def _step_valid(self, msg):
+        # 引擎在速度低于 0.08 时补足驻车制动力。临时配置只用于本帧正常等灯。
+        original = self.cfg
+        try:
+            return super()._step_valid(msg)
+        finally:
+            self.cfg = original
+
+    def _base_speed(self, msg, path, ego_s, sim_now):
+        fresh = self._base_target is None
+        cap = super()._base_speed(msg, path, ego_s, sim_now)
+        if fresh:
+            self._cycle_key = None
+            self._gate = "waiting"
+            self._bend_until = -math.inf
+            self._weak_drive = False
+            self._light_hold = False
+            self._plan_speed = self.cfg.STRAIGHT_SPEED
+        # 同时检查全局路线和滚动轨迹，提前减速，避免出弯时突然提速。
+        curve = path.max_curvature_ahead(ego_s, 11.0, step=1.0)
+        if self._measure_path is not path:
+            curve = max(
+                curve,
+                self._measure_path.max_curvature_ahead(self._measure_s, 11.0, step=1.0),
+            )
+        if curve > 0.03 or abs(self.pursuit.last_steering) > 0.12:
+            self._bend_until = sim_now + 0.65
+        self.longitudinal.bending = sim_now <= self._bend_until
+        desired = 1.98 if self.longitudinal.bending else self.cfg.STRAIGHT_SPEED
+        # 若进场已有较高车速，分段释放速度，实际踏板始终受 STRAIGHT_SPEED 约束。
+        if fresh:
+            self._plan_speed = max(desired, msg.main_vehicle.speed + 0.06)
+        dt = self._frame_dt
+        self._plan_speed = clamp(
+            desired, self._plan_speed - 0.58 * dt, self._plan_speed + 0.36 * dt
+        )
+        if self._weak_drive and not self.longitudinal.bending:
+            return min(cap, 4.55)
+        return min(cap, self._plan_speed)
+
+    def _signal_constraint(
+        self, msg, path, measure_path, measure_s, ego_s, speed, target
+    ):
+        # 只使用本帧识别到的直行灯，避免读取上一帧残留的绿灯。
+        self._last_signal = None
+        cap, blocked = super()._signal_constraint(
+            msg, path, measure_path, measure_s, ego_s, speed, target
+        )
+        self._stop_distance = None
+        self._signal_cap = cap
+        mem = self._signal_memory
+        if self._passed_lights:
+            self._gate = "passed"
+            return cap, blocked
+        if mem is None:
+            self._gate = "no_light"
+            return 0.0, True
+        if self._cycle_key != mem.key:
+            self._cycle_key = mem.key
+            self._changed = False
+            self._stopped = False
+            self._released = False
+        now = float(msg.scene_status.used_time)
+        front = mem.gap - self._half_length(msg)
+        gap = front - self.cfg.STOP_LINE_MARGIN
+        light = self._last_signal
+        # 引擎会把无效灯色按红灯处理；只有原始灯色有效时才算换相。
+        color = next(
+            (
+                field(l, "straight_state")
+                for l in msg.lights
+                if (
+                    str(field(l, "id", default="")),
+                    str(field(l, "road_id", default="")),
+                )
+                == mem.key
+            ),
+            None,
+        )
+        color = getattr(color, "value", color)
+        green = (
+            light is not None
+            and light.state == TrafficLightState.GREEN
+            and color == TrafficLightState.GREEN.value
+        )
+        if light and color in (
+            TrafficLightState.RED.value,
+            TrafficLightState.YELLOW.value,
+        ):
+            self._changed = True
+        # 检查同车道的车尾是否已离开出口。前车刚起步仍需等待。
+        for ob in msg.obstacles:
+            if not is_vehicle(ob):
+                continue
+            ds, d = measure_path.nearby(ob.pos_x, ob.pos_y, measure_s, ahead=90.0)
+            if ds <= 0 or abs(d) > 2.15:
+                continue
+            rear = ds - mem.gap - 0.5 * (ob.length or 4.8)
+            if rear <= self.cfg.DOWNSTREAM_BLOCK_DIST:
+                self._blocked_until = now + self.cfg.CLEAR_SECONDS
+        clear = now >= self._blocked_until
+        if not self._released and speed < 0.08 and gap <= 0.6:
+            self._stopped = True
+        allow = green and self._changed and self._stopped and clear and not blocked
+        if allow:
+            self._released = True
+            self._gate = "go"
+            return cap, False
+        self._gate = (
+            "no_light"
+            if not light
+            else "first_green"
+            if not self._changed
+            else "red"
+            if not green
+            else "queue"
+            if not clear
+            else "stopping"
+        )
+        mem.blocked = True
+        self._stop_distance = gap
+        if self._stopped or gap < 0.22:
+            cap = 0.0
+        else:
+            cap = min(cap, stopping_speed(gap, 1.05, 0.39), gap)
+        self._signal_cap = cap
+        return cap, True
+
+    def _lane_debug(self, x, y):
+        return (
+            super()._lane_debug(x, y) + " 第25题=" + getattr(self, "_gate", "waiting")
+        )
+
+    def _pedals(self, msg, speed, target, now, forward, waiting):
+        c = self.longitudinal
+        dist = getattr(self, "_stop_distance", None)
+        signal_only = dist is not None and target >= self._signal_cap - 1e-6
+        release = self._light_hold
+        self._light_hold = False
+        if (
+            signal_only
+            and forward
+            and not self._urgent
+            and target <= 0
+            and dist > -0.85
+            and speed < (0.28 if release else 0.14)
+        ):
+            self._light_hold = True
+            c.command(speed, 0.0, now, straight=False)
+            c.drive_mode = "exit_v46_hold"
+            self.cfg = copy(self.cfg)
+            self.cfg.MAX_BRAKE = 0.009
+            return 0.0, self.cfg.MAX_BRAKE
+        if getattr(c, "low_gain", False):
+            self._weak_drive = True
+        if self._weak_drive and (c._accel > 4.35 or c.filtered_accel > 4.1):
+            self._weak_drive = False
+        if self._weak_drive:
+            if speed < 0.08 and target <= 0:
+                self._weak_drive = False
+            return super()._pedals(msg, speed, target, now, forward, waiting)
+        # 正常红灯停车时避免低速直接满刹。紧急避障或制动距离不足时保留强制制动。
+        if (
+            signal_only
+            and forward
+            and not self._urgent
+            and target <= 0
+            and speed >= 0.08
+            and speed**2 / 3.0 + 0.2 * speed < dist + 1.1
+        ):
+            c.command(speed, 0.0, now, straight=False)
+            c.drive_mode = "exit_v46_stop"
+            return 0.0, clamp(0.045 * speed, 0.006, 0.033)
+        if self._urgent or not forward or target <= 0:
+            return c.command(speed, 0.0, now, straight=False)
+        constrained = target < self._dbg["base"] - 1e-6
+        c.clear = (
+            (not waiting or signal_only)
+            and not constrained
+            and self._path_source in ("route", "trajectory")
+        )
+        # 真实放行、无冲突才恢复起步。保留速度差分历史，解除上一帧的制动记忆。
+        if release and c.clear and speed < 0.28 and target >= 1.5:
+            c.last_brake = 0.0
+            c.last_throttle = self.cfg.LAUNCH_PEDAL
+        previous_brake = c.last_brake
+        u, b = c.command(speed, target, now, straight=True)
+        if signal_only and dist < 0.45 and speed > 0.08:
+            u = 0.0
+        if constrained and speed > target:
+            if signal_only and dist > 0.0:
+                limit = min(0.065, previous_brake + 0.14 * self._frame_dt)
+                b = min(limit, max(b, 0.09 * (speed - target)))
+                if c._accel < -1.9:
+                    b = 0.0
+                c.last_brake = b
+                return 0.0, b
+            return 0.0, max(b, min(self.cfg.MAX_BRAKE, 0.18 * (speed - target)))
+        return u, b
+
+    def _steer(self, msg, path, ego_s, speed, forward, ego_d, parking):
+        if self._light_hold:
+            self.pursuit.last_steering = 0.0
+            return 0.0
+        return super()._steer(msg, path, ego_s, speed, forward, ego_d, parking)
 
 
 # ================= 第 26 题  车辆汇入  [s26_merge.py] =================
+class MergePedals(BaseLongitudinal):
+    def _reset_straight(self):
+        self._pedal_model = "merge_v48"
+        self._still_time = 0.0
+        self._assist = False
+        self._extra = 0.0
+
+    def _straight_command(self, v, target, dt):
+        a, af = self._accel, self.filtered_accel
+        high = max(a, af)
+        error = target - v
+        # 低速脉动不是起步完成。遇到让行、制动或目标速度下降，立即撤销补偿。
+        free = self.clear and error > 0.6 and target > 1.0 and self.last_brake <= 0
+        if not free:
+            self._still_time = self._extra = 0.0
+        elif v < 1.05:
+            self._still_time += dt
+            if self._still_time > 0.9 and af < 0.5 and high < 0.95:
+                self._extra = min(0.0042, self._extra + dt * 0.00145)
+        elif v > 1.25:
+            self._still_time = 0.0
+            self._extra = max(0.0, self._extra - 0.002 * dt)
+        if high > 2.6:
+            self._extra = max(0.0, self._extra - 0.001 * dt)
+        self._assist = self._extra > 0
+        self.drive_mode = "merge_v48_track"
+        if error < -0.12 or (self.last_brake > 0 and error < -0.04):
+            self.drive_mode = "merge_v48_trim"
+            demand = clamp(-0.036 * error + 0.008 * af, 0.0, 0.038)
+            if min(a, af) < -1.7:
+                demand = 0.0
+            return 0.0, min(demand, self.last_brake + 0.085 * dt, self.cfg.MAX_BRAKE)
+        if self.last_brake > 0 or v + 0.24 * max(0.0, high) > target + 0.03:
+            self.drive_mode = "merge_v48_ease"
+            return 0.0, 0.0
+        # 蠕行时速度反馈偶尔跳变一帧，暂停加油，持续加速则立即收油。
+        if self._assist and v < 0.2 and 1.65 < a < 2.8 and af < 0.65:
+            self.drive_mode = "merge_v48_pause"
+            return self.last_throttle, 0.0
+        if high > 2.25:
+            self.drive_mode = "merge_v48_ease"
+            return (
+                min(0.00055, self.last_throttle) if error > 0.75 and high < 3.9 else 0.0
+            ), 0.0
+        if self._assist and free and v < 1.25:
+            self.drive_mode = "merge_v48_assist"
+            want = clamp(0.003 * (0.90 - max(af, 0.6 * a)), -0.012, 0.002)
+            u = clamp(
+                self.last_throttle + dt * want, 0.0, self.cfg.LAUNCH_PEDAL + self._extra
+            )
+            if high > 1.65:
+                u = min(u, self.last_throttle * 0.78)
+        elif v < 0.1 and target > 0.5:
+            self.drive_mode = "merge_v48_launch"
+            u = self.cfg.LAUNCH_PEDAL
+            if high > 1.35:
+                u = min(u, 0.002)
+        else:
+            # 预估动力延迟期间的增速，转弯中只给小幅补偿。
+            pred = v + 0.22 * max(0.0, high)
+            want = clamp(1.2 * (target - pred - 0.055), -0.65, 1.0)
+            rate = clamp(0.008 * (want - max(af, 0.6 * a)), -0.016, 0.0028)
+            u = clamp(
+                self.last_throttle + rate * dt,
+                0.0,
+                min(0.009, 0.00345 + self._extra + 0.0011 * v * v),
+            )
+            if high > 1.65:
+                u = min(u, 0.0016)
+            if error > 0.75 and v < 1.2:
+                u = max(u, 0.00055)
+        return min(u, self.cfg.MAX_THROTTLE), 0.0
+
+
 class Scene26(SceneBase):
     NUMBER = 26
     TITLE = "车辆汇入"
     KIND = SceneKind.DRIVE
     SETTINGS = {
-        "CRUISE_SPEED": 8.0,
+        "CRUISE_SPEED": 3.25,
+        "STRAIGHT_SPEED": 3.25,
+        "LAUNCH_PEDAL": 0.0032,
         "CLEAR_SECONDS": 0.45,
         "FOLLOW_HORIZON": 50.0,
     }
     CROSSING = True
+    LOG_ALL = True
+    PEDALS = MergePedals
+
+    def _base_speed(self, msg, path, ego_s, sim_now):
+        fresh = self._base_target is None
+        cap = super()._base_speed(msg, path, ego_s, sim_now)
+        curve = path.max_curvature_ahead(ego_s, 10.0, step=1.0)
+        if self._measure_path is not path:
+            curve = max(
+                curve,
+                self._measure_path.max_curvature_ahead(self._measure_s, 10.0, step=1.0),
+            )
+        if fresh:
+            self._bend_end = -math.inf
+            self._plan = cap
+        if curve > 0.055 or abs(self.pursuit.last_steering) > 0.22:
+            self._bend_end = sim_now + 0.7
+        desired = 2.35 if sim_now <= self._bend_end else self.cfg.CRUISE_SPEED
+        self._plan = clamp(
+            desired,
+            self._plan - 0.60 * self._frame_dt,
+            self._plan + 0.42 * self._frame_dt,
+        )
+        return min(cap, self._plan)
+
+    def _pedals(self, msg, speed, target, now, forward, waiting):
+        if self._urgent or not forward or target <= 0:
+            return super()._pedals(msg, speed, target, now, forward, waiting)
+        c = self.longitudinal
+        c.clear = (
+            not waiting
+            and target >= self._dbg["base"] - 1e-6
+            and self._path_source in ("trajectory", "route")
+            and (msg.main_vehicle.brake or 0) < 0.005
+        )
+        u, b = c.command(speed, target, now, straight=True)
+        # 跟车和冲突让行需要比普通巡航更强的制动，紧急场景仍由引擎接管。
+        if waiting and speed > target + 0.1:
+            u = 0.0
+            b = max(b, min(self.cfg.MAX_BRAKE, 0.10 * (speed - target)))
+            c.last_throttle, c.last_brake = u, b
+        return u, b
 
 
 # ================= 第 27 题  车辆切出  [s27_cut_out.py] =================
+class CutOutPedals(BaseLongitudinal):
+    def _reset_straight(self):
+        self._pedal_model = "cutout_v49"
+        self._still_time = 0.0
+        self._assist = False
+        self._extra = 0.0
+
+    def _straight_command(self, v, target, dt):
+        a, af = self._accel, self.filtered_accel
+        high = max(a, af)
+        error = target - v
+        # 低速脉动不是起步完成。遇到让行、制动或目标速度下降，立即撤销补偿。
+        free = self.clear and error > 0.6 and target > 1.0 and self.last_brake <= 0
+        if not free:
+            self._still_time = self._extra = 0.0
+        elif v < 1.05:
+            self._still_time += dt
+            if self._still_time > 0.9 and af < 0.5 and high < 0.95:
+                self._extra = min(0.0042, self._extra + dt * 0.00145)
+        elif v > 1.25:
+            self._still_time = 0.0
+            self._extra = max(0.0, self._extra - 0.002 * dt)
+        if high > 2.6:
+            self._extra = max(0.0, self._extra - 0.001 * dt)
+        self._assist = self._extra > 0
+        self.drive_mode = "cutout_v49_track"
+        if error < -0.12 or (self.last_brake > 0 and error < -0.04):
+            self.drive_mode = "cutout_v49_trim"
+            demand = clamp(-0.036 * error + 0.008 * af, 0.0, 0.038)
+            if min(a, af) < -1.7:
+                demand = 0.0
+            return 0.0, min(demand, self.last_brake + 0.085 * dt, self.cfg.MAX_BRAKE)
+        if self.last_brake > 0 or v + 0.24 * max(0.0, high) > target + 0.03:
+            self.drive_mode = "cutout_v49_ease"
+            return 0.0, 0.0
+        # 蠕行时速度反馈偶尔跳变一帧，暂停加油，持续加速则立即收油。
+        if self._assist and v < 0.2 and 1.65 < a < 2.8 and af < 0.65:
+            self.drive_mode = "cutout_v49_pause"
+            return self.last_throttle, 0.0
+        if high > 2.25:
+            self.drive_mode = "cutout_v49_ease"
+            return (
+                min(0.00055, self.last_throttle) if error > 0.75 and high < 3.9 else 0.0
+            ), 0.0
+        if self._assist and free and v < 1.25:
+            self.drive_mode = "cutout_v49_assist"
+            want = clamp(0.003 * (0.90 - max(af, 0.6 * a)), -0.012, 0.002)
+            u = clamp(
+                self.last_throttle + dt * want, 0.0, self.cfg.LAUNCH_PEDAL + self._extra
+            )
+            if high > 1.65:
+                u = min(u, self.last_throttle * 0.78)
+        elif v < 0.1 and target > 0.5:
+            self.drive_mode = "cutout_v49_launch"
+            u = self.cfg.LAUNCH_PEDAL
+            if high > 1.35:
+                u = min(u, 0.002)
+        else:
+            # 预估动力延迟期间的增速，转弯中只给小幅补偿。
+            pred = v + 0.22 * max(0.0, high)
+            want = clamp(1.2 * (target - pred - 0.055), -0.65, 1.0)
+            rate = clamp(0.008 * (want - max(af, 0.6 * a)), -0.016, 0.0028)
+            u = clamp(
+                self.last_throttle + rate * dt,
+                0.0,
+                min(0.014, 0.00345 + self._extra + 0.0011 * v * v),
+            )
+            if high > 1.65:
+                u = min(u, 0.0016)
+            if error > 0.75 and v < 1.2:
+                u = max(u, 0.00055)
+        return min(u, self.cfg.MAX_THROTTLE), 0.0
+
+
 class Scene27(SceneBase):
     NUMBER = 27
     TITLE = "车辆切出"
     KIND = SceneKind.DRIVE
     SETTINGS = {
         "CRUISE_SPEED": 8.0,
+        "STRAIGHT_SPEED": 4.75,
+        "LAUNCH_PEDAL": 0.0032,
         "STATIC_OBSTACLE_RANGE": 30.0,
         "STATIC_OBSTACLE_SPEED": 6.0,
         "CLEAR_SECONDS": 0.45,
     }
     CHANGE_LANE = True
     CROSSING = True
+    LOG_ALL = True
+    PEDALS = CutOutPedals
+
+    def _pedals(self, msg, speed, target, now, forward, waiting):
+        if self._urgent or not forward or target <= 0 or (waiting and speed > target):
+            return super()._pedals(msg, speed, target, now, forward, waiting)
+        c = self.longitudinal
+        c.clear = (
+            not waiting
+            and target >= self._dbg["base"] - 1e-6
+            and self._path_source in ("trajectory", "route")
+            and (msg.main_vehicle.brake or 0) < 0.005
+        )
+        u, b = c.command(speed, target, now, straight=True)
+        return u, b
 
 
 # ================= AIC 单车 27 题 V5  [main.py] =================
